@@ -129,6 +129,12 @@ systemctl --user edit bitwarden-keyring.service
 
 Baseline unit: `dist/bitwarden-keyring.service`.
 
+## Security
+
+`bw serve` listens on `127.0.0.1` (port from `--bw-port`) without authentication. While the vault is unlocked, any local user or process that can reach loopback can read it. Prefer single-user machines, and use `--components` to enable only what you need.
+
+The SSH agent ignores the `ssh-add -X` unlock passphrase; the agent unlocks when the Bitwarden vault is unlocked.
+
 ## Troubleshooting
 
 - "name already owned": another provider owns `org.freedesktop.secrets` (see Conflicts)
