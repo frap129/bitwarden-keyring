@@ -1,6 +1,7 @@
 package mapping
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/joe/bitwarden-keyring/internal/bitwarden"
@@ -24,6 +25,20 @@ const (
 	SchemaGenericSecret   = "org.freedesktop.Secret.Generic"
 	SchemaNetworkPassword = "org.gnome.keyring.NetworkPassword"
 )
+
+// CoreAttributes are derived from item properties rather than custom fields
+var CoreAttributes = map[string]bool{
+	"label":      true,
+	AttrSchema:   true,
+	AttrService:  true,
+	AttrUsername: true,
+	AttrUser:     true,
+	AttrDomain:   true,
+	AttrServer:   true,
+	AttrProtocol: true,
+	AttrPort:     true,
+	AttrPath:     true,
+}
 
 // ItemToAttributes converts a Bitwarden item to libsecret attributes
 func ItemToAttributes(item *bitwarden.Item) map[string]string {
@@ -57,12 +72,20 @@ func ItemToAttributes(item *bitwarden.Item) map[string]string {
 	// Add item name as a searchable attribute
 	attrs["label"] = item.Name
 
-	// Add schema
 	attrs[AttrSchema] = SchemaGenericSecret
 
-	// Add custom fields as attributes
+	// Add custom text fields as attributes; they must not override core attributes
 	for _, field := range item.Fields {
-		if field.Type == 0 { // text field
+		if field.Type != 0 {
+			continue
+		}
+		if field.Name == AttrSchema {
+			if field.Value != "" {
+				attrs[AttrSchema] = field.Value
+			}
+			continue
+		}
+		if !CoreAttributes[field.Name] {
 			attrs[field.Name] = field.Value
 		}
 	}
@@ -77,47 +100,16 @@ func MatchesAttributes(item *bitwarden.Item, attrs map[string]string) bool {
 		return false
 	}
 
+	hasURIAttrs := false
 	for key, value := range attrs {
 		switch key {
 		case AttrSchema:
 			// Skip schema matching for now - we handle all schemas
 			continue
 
-		case AttrService, AttrDomain, AttrServer:
-			// Match against URIs
-			if !matchesURI(item, value) {
-				return false
-			}
-
-		case AttrProtocol:
-			// Match protocol against URI scheme
-			if len(item.Login.URIs) == 0 {
-				return false
-			}
-			uri := item.Login.URIs[0].URI
-			if !strings.HasPrefix(strings.ToLower(uri), strings.ToLower(value)+"://") {
-				return false
-			}
-
-		case AttrPort:
-			// Match port against URI
-			if len(item.Login.URIs) == 0 {
-				return false
-			}
-			uri := item.Login.URIs[0].URI
-			if !matchesPort(uri, value) {
-				return false
-			}
-
-		case AttrPath:
-			// Match path against URI
-			if len(item.Login.URIs) == 0 {
-				return false
-			}
-			uri := item.Login.URIs[0].URI
-			if !matchesPath(uri, value) {
-				return false
-			}
+		case AttrService, AttrDomain, AttrServer, AttrProtocol, AttrPort, AttrPath:
+			// Checked together below so a single URI must satisfy all of them
+			hasURIAttrs = true
 
 		case AttrUsername, AttrUser:
 			// Match against username
@@ -139,39 +131,73 @@ func MatchesAttributes(item *bitwarden.Item, attrs map[string]string) bool {
 		}
 	}
 
-	return true
-}
-
-// matchesURI checks if any of the item's URIs match the given value
-func matchesURI(item *bitwarden.Item, value string) bool {
-	if item.Login == nil {
+	if hasURIAttrs && !anyURI(item, func(uri string) bool { return uriMatchesAttributes(uri, attrs) }) {
 		return false
 	}
 
-	valueLower := strings.ToLower(value)
-	valueDomain := extractDomain(value)
+	return true
+}
 
+// uriMatchesAttributes checks if a single URI satisfies every URI-related attribute
+func uriMatchesAttributes(uri string, attrs map[string]string) bool {
+	for key, value := range attrs {
+		// Empty components are ignored, as in BuildURIFromAttributes
+		if value == "" && (key == AttrProtocol || key == AttrPort || key == AttrPath) {
+			continue
+		}
+		switch key {
+		case AttrService, AttrDomain, AttrServer:
+			if !uriMatchesValue(uri, value) {
+				return false
+			}
+		case AttrProtocol:
+			scheme, _, _, _ := splitURI(uri)
+			if scheme == "" || !strings.EqualFold(scheme, value) {
+				return false
+			}
+		case AttrPort:
+			if !matchesPort(uri, value) {
+				return false
+			}
+		case AttrPath:
+			if !matchesPath(uri, value) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// anyURI reports whether any of the item's non-blank URIs satisfies match
+func anyURI(item *bitwarden.Item, match func(uri string) bool) bool {
 	for _, uri := range item.Login.URIs {
-		uriLower := strings.ToLower(uri.URI)
-		uriDomain := extractDomain(uri.URI)
-
-		// Exact match
-		if uriLower == valueLower {
-			return true
-		}
-
-		// Domain match
-		if valueDomain != "" && uriDomain == valueDomain {
-			return true
-		}
-
-		// Contains match (for partial URLs)
-		if strings.Contains(uriLower, valueLower) || strings.Contains(valueLower, uriLower) {
+		if strings.TrimSpace(uri.URI) != "" && match(uri.URI) {
 			return true
 		}
 	}
-
 	return false
+}
+
+// uriMatchesValue checks if a stored URI equals value or shares its host with
+// compatible ports (equal, or absent on either side)
+func uriMatchesValue(stored, value string) bool {
+	stored = strings.TrimSpace(stored)
+	value = strings.TrimSpace(value)
+	if stored == "" || value == "" {
+		return false
+	}
+	if strings.EqualFold(stored, value) {
+		return true
+	}
+	_, valueHost, valuePort, _ := splitURI(value)
+	if valueHost == "" {
+		return false
+	}
+	_, storedHost, storedPort, _ := splitURI(stored)
+	if !strings.EqualFold(storedHost, valueHost) {
+		return false
+	}
+	return valuePort == "" || storedPort == "" || valuePort == storedPort
 }
 
 // matchesField checks if an item has a custom field matching the given key/value
@@ -186,130 +212,99 @@ func matchesField(item *bitwarden.Item, key, value string) bool {
 
 // matchesPort checks if a URI contains the given port
 func matchesPort(uri, port string) bool {
-	// Extract host:port portion from URI
-	u := uri
-	// Remove protocol
-	if idx := strings.Index(u, "://"); idx != -1 {
-		u = u[idx+3:]
-	}
-	// Remove path
-	if idx := strings.Index(u, "/"); idx != -1 {
-		u = u[:idx]
-	}
-	// Handle IPv6 addresses (e.g., [::1]:8080)
-	if strings.HasPrefix(u, "[") {
-		// IPv6 address - look for ]:port
-		if idx := strings.Index(u, "]:"); idx != -1 {
-			uriPort := u[idx+2:]
-			return uriPort == port
-		}
-		// No port after IPv6 address
-	} else if idx := strings.LastIndex(u, ":"); idx != -1 {
-		// IPv4 or hostname with port
-		uriPort := u[idx+1:]
+	scheme, _, uriPort, _ := splitURI(uri)
+	if uriPort != "" {
 		return uriPort == port
 	}
 	// No port in URI - check for default ports
-	if strings.HasPrefix(strings.ToLower(uri), "https://") && port == "443" {
-		return true
-	}
-	if strings.HasPrefix(strings.ToLower(uri), "http://") && port == "80" {
-		return true
+	switch strings.ToLower(scheme) {
+	case "https":
+		return port == "443"
+	case "http":
+		return port == "80"
 	}
 	return false
 }
 
 // matchesPath checks if a URI contains the given path (exact match per Secret Service spec)
 func matchesPath(uri, path string) bool {
-	// Extract path portion from URI
-	u := uri
-	// Remove protocol
-	if idx := strings.Index(u, "://"); idx != -1 {
-		u = u[idx+3:]
+	_, _, _, uriPath := splitURI(uri)
+	if uriPath == "" {
+		// No path in URI - only match if expected path is empty or "/"
+		return path == "" || path == "/"
 	}
-	// Find path start
-	if idx := strings.Index(u, "/"); idx != -1 {
-		uriPath := u[idx:]
-		// Normalize paths for comparison
-		expectedPath := path
-		if !strings.HasPrefix(expectedPath, "/") {
-			expectedPath = "/" + expectedPath
-		}
-		// Exact match: paths must match exactly, or URI path must be a sub-path
-		// (e.g., expectedPath="/api" matches uriPath="/api" or "/api/v1", but not "/api2")
-		return uriPath == expectedPath || strings.HasPrefix(uriPath, expectedPath+"/")
+	expectedPath := path
+	if !strings.HasPrefix(expectedPath, "/") {
+		expectedPath = "/" + expectedPath
 	}
-	// No path in URI - only match if expected path is empty or "/"
-	return path == "" || path == "/"
+	// Exact match: paths must match exactly, or URI path must be a sub-path
+	// (e.g., expectedPath="/api" matches uriPath="/api" or "/api/v1", but not "/api2")
+	return uriPath == expectedPath || strings.HasPrefix(uriPath, expectedPath+"/")
 }
 
-// extractDomain extracts the domain from a URL or returns the input if not a URL
-func extractDomain(uri string) string {
-	// Remove protocol
-	uri = strings.TrimPrefix(uri, "https://")
-	uri = strings.TrimPrefix(uri, "http://")
-
-	// Remove path
-	if idx := strings.Index(uri, "/"); idx != -1 {
-		uri = uri[:idx]
+// splitURI splits a URI into scheme, host, port and path. Userinfo, query and
+// fragment are dropped; IPv6 hosts keep their brackets.
+func splitURI(uri string) (scheme, host, port, path string) {
+	rest := strings.TrimSpace(uri)
+	if before, after, found := strings.Cut(rest, "://"); found {
+		scheme, rest = before, after
 	}
 
-	// Handle IPv6 addresses (e.g., [::1]:8080)
-	if strings.HasPrefix(uri, "[") {
-		// Find closing bracket
-		if idx := strings.Index(uri, "]"); idx != -1 {
-			// Return the bracketed IPv6 address without port
-			return strings.ToLower(uri[:idx+1])
+	authority := rest
+	if idx := strings.IndexAny(rest, "/?#"); idx != -1 {
+		authority = rest[:idx]
+		if rest[idx] == '/' {
+			path = rest[idx:]
+			if end := strings.IndexAny(path, "?#"); end != -1 {
+				path = path[:end]
+			}
 		}
-		// Malformed IPv6, return as-is
-		return strings.ToLower(uri)
 	}
 
-	// Remove port for non-IPv6 (use LastIndex to handle edge cases)
-	if idx := strings.LastIndex(uri, ":"); idx != -1 {
-		uri = uri[:idx]
+	if idx := strings.LastIndex(authority, "@"); idx != -1 {
+		authority = authority[idx+1:]
 	}
 
-	return strings.ToLower(uri)
+	if strings.HasPrefix(authority, "[") {
+		if idx := strings.Index(authority, "]"); idx != -1 {
+			host = authority[:idx+1]
+			if after, found := strings.CutPrefix(authority[idx+1:], ":"); found {
+				port = after
+			}
+			return scheme, host, port, path
+		}
+		return scheme, authority, "", path
+	}
+
+	host = authority
+	if idx := strings.LastIndex(authority, ":"); idx != -1 {
+		host, port = authority[:idx], authority[idx+1:]
+	}
+	return scheme, host, port, path
+}
+
+// extractDomain extracts the lowercase host from a URL or returns the input if not a URL
+func extractDomain(uri string) string {
+	_, host, _, _ := splitURI(uri)
+	return strings.ToLower(host)
 }
 
 // extractURIComponents extracts protocol, port, and path from a URI
 func extractURIComponents(uri string) (protocol, port, path string) {
-	// Extract protocol
-	if idx := strings.Index(uri, "://"); idx != -1 {
-		protocol = uri[:idx]
-		uri = uri[idx+3:]
-	}
-
-	// Extract path (everything after first /)
-	// For IPv6, path comes after the closing bracket
-	if idx := strings.Index(uri, "/"); idx != -1 {
-		path = uri[idx:]
-		uri = uri[:idx]
-	}
-
-	// Extract port - handle IPv6 addresses (e.g., [::1]:8080)
-	if strings.HasPrefix(uri, "[") {
-		// IPv6 address - look for ]:port
-		if idx := strings.Index(uri, "]:"); idx != -1 {
-			port = uri[idx+2:]
-		}
-	} else if idx := strings.LastIndex(uri, ":"); idx != -1 {
-		// IPv4 or hostname with port
-		port = uri[idx+1:]
-	}
-
+	protocol, _, port, path = splitURI(uri)
 	return protocol, port, path
 }
 
 // BuildURIFromAttributes constructs a URI from libsecret attributes
 func BuildURIFromAttributes(attrs map[string]string) string {
 	// Try service first
-	if service, ok := attrs[AttrService]; ok && service != "" {
-		// If service already has a scheme, use as-is
-		if strings.Contains(service, "://") {
-			return service
-		}
+	service := attrs[AttrService]
+	// If service already has a scheme, use as-is
+	if scheme, _, found := strings.Cut(service, "://"); found && scheme != "" {
+		return service
+	}
+	service, _ = strings.CutPrefix(service, "://")
+	if service != "" {
 		// Otherwise, treat as hostname and build full URI with components
 		protocol := "https"
 		if p, ok := attrs[AttrProtocol]; ok && p != "" {
@@ -356,7 +351,7 @@ func BuildURIFromAttributes(attrs map[string]string) string {
 
 	// Add protocol if specified
 	protocol := "https"
-	if p, ok := attrs[AttrProtocol]; ok {
+	if p, ok := attrs[AttrProtocol]; ok && p != "" {
 		protocol = p
 	}
 
@@ -446,12 +441,64 @@ func UpdateItemFromAttributes(item *bitwarden.Item, attrs map[string]string) {
 			// These are handled as part of URI building, skip individual processing
 			continue
 
+		case AttrSchema:
+			updateOrAddField(item, key, value)
+
 		default:
 			if ReservedAttributes[key] {
 				continue // Skip system attributes
 			}
 			updateOrAddField(item, key, value)
 		}
+	}
+}
+
+// ReplaceItemAttributes replaces the item's attributes with attrs: username,
+// the primary URI and all text fields are reset; other URIs and non-text
+// fields are kept.
+func ReplaceItemAttributes(item *bitwarden.Item, attrs map[string]string) {
+	_, hasUsername := attrs[AttrUsername]
+	_, hasUser := attrs[AttrUser]
+	uri := BuildURIFromAttributes(attrs)
+	if item.Login == nil && (hasUsername || hasUser || uri != "") {
+		item.Login = &bitwarden.Login{}
+	}
+
+	if item.Login != nil {
+		item.Login.Username = nil
+		if hasUsername || hasUser {
+			username := GetUsername(attrs)
+			item.Login.Username = &username
+		}
+
+		if uri != "" {
+			if len(item.Login.URIs) > 0 {
+				item.Login.URIs[0].URI = uri
+			} else {
+				item.Login.URIs = []bitwarden.URI{{URI: uri}}
+			}
+		} else if len(item.Login.URIs) > 0 {
+			item.Login.URIs = item.Login.URIs[1:]
+		}
+	}
+
+	fields := make([]bitwarden.Field, 0, len(item.Fields))
+	for _, f := range item.Fields {
+		if f.Type != 0 {
+			fields = append(fields, f)
+		}
+	}
+	item.Fields = fields
+
+	keys := make([]string, 0, len(attrs))
+	for key := range attrs {
+		if key == AttrSchema || (!CoreAttributes[key] && !ReservedAttributes[key]) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		item.Fields = append(item.Fields, bitwarden.Field{Name: key, Value: attrs[key], Type: 0})
 	}
 }
 
