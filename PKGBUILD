@@ -6,16 +6,16 @@ pkgdesc="A D-Bus service implementing the Secret Service API using Bitwarden as 
 arch=('x86_64' 'aarch64')
 url="https://github.com/joe/bitwarden-keyring"
 license=('MIT')
+depends=('bitwarden-cli')
 makedepends=('go')
 optdepends=(
-    'bitwarden-cli: Required, can be installed via npm'
     'zenity: GTK password prompt'
     'kdialog: KDE password prompt'
     'rofi: password prompt for tiling WMs'
     'noctalia-shell: Native panel-based password prompts'
 )
 provides=('secret-service')
-conflicts=('gnome-keyring' 'kwalletd' 'keepassxc')
+conflicts=('gnome-keyring')
 backup=()
 source=()
 sha256sums=()
@@ -26,9 +26,14 @@ build() {
     export CGO_CFLAGS="${CFLAGS}"
     export CGO_CXXFLAGS="${CXXFLAGS}"
     export CGO_LDFLAGS="${LDFLAGS}"
-    export GOFLAGS="-buildmode=pie -trimpath -ldflags=-linkmode=external -mod=readonly -modcacherw"
+    export GOFLAGS="-buildmode=pie -trimpath -mod=readonly -modcacherw"
 
-    go build -o "$pkgname" -ldflags "-X main.version=${pkgver}" ./cmd/bitwarden-keyring
+    go build -o "$pkgname" -ldflags "-linkmode=external -X main.version=${pkgver}" ./cmd/bitwarden-keyring
+}
+
+check() {
+    cd "$srcdir/.."
+    go test ./...
 }
 
 package() {
@@ -44,6 +49,8 @@ package() {
     # Install systemd user service
     install -Dm644 dist/bitwarden-keyring.service \
         "$pkgdir/usr/lib/systemd/user/bitwarden-keyring.service"
+
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 
     # Install README
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"

@@ -10,13 +10,21 @@ ExecStart=bitwarden-keyring
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=bitwarden-keyring
+RuntimeDirectoryMode=0700
+UMask=0077
 
 # Security hardening
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths="%h/.config/Bitwarden CLI"
+ReadWritePaths=-"%h/.config/Bitwarden CLI" -%h/.config/bitwarden-keyring
 PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=default.target
