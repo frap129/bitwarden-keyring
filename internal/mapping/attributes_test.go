@@ -804,6 +804,36 @@ func TestItemToAttributes_EmptySchemaFieldUsesDefault(t *testing.T) {
 	}
 }
 
+func TestMatchesAttributes_OnlyTextFieldsMatch(t *testing.T) {
+	tests := []struct {
+		name          string
+		inputType     int
+		expectedMatch bool
+	}{
+		{"text field matches", 0, true},
+		{"hidden field does not match", 1, false},
+		{"boolean field does not match", 2, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Arrange
+			inputItem := &bitwarden.Item{
+				Login:  &bitwarden.Login{},
+				Fields: []bitwarden.Field{{Name: "secret", Value: "s3cr3t", Type: tt.inputType}},
+			}
+			inputAttrs := map[string]string{"secret": "s3cr3t"}
+
+			// Act
+			actualMatch := MatchesAttributes(inputItem, inputAttrs)
+
+			// Assert
+			if actualMatch != tt.expectedMatch {
+				t.Errorf("expected %v, got %v", tt.expectedMatch, actualMatch)
+			}
+		})
+	}
+}
+
 func TestBuildURIFromAttributes_ServiceWithEmptyScheme(t *testing.T) {
 	// Arrange
 	inputAttrs := map[string]string{"service": "://host"}

@@ -200,10 +200,10 @@ func uriMatchesValue(stored, value string) bool {
 	return valuePort == "" || storedPort == "" || valuePort == storedPort
 }
 
-// matchesField checks if an item has a custom field matching the given key/value
+// matchesField checks if an item has a custom text field matching the given key/value
 func matchesField(item *bitwarden.Item, key, value string) bool {
 	for _, field := range item.Fields {
-		if field.Name == key && field.Value == value {
+		if field.Type == 0 && field.Name == key && field.Value == value {
 			return true
 		}
 	}
