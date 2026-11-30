@@ -5,13 +5,30 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh/agent"
+
 	"github.com/joe/bitwarden-keyring/internal/bitwarden"
 )
+
+// privateTempDir returns a 0700 temp dir; t.TempDir() subdirs follow the umask (often 0775).
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	return dir
+}
 
 func TestServer_SocketPath(t *testing.T) {
 	socketPath := "/tmp/test-ssh-agent.sock"
@@ -24,7 +41,7 @@ func TestServer_SocketPath(t *testing.T) {
 
 func TestServer_StartStop(t *testing.T) {
 	// Use a temporary directory for the socket
-	tmpDir := t.TempDir()
+	tmpDir := privateTempDir(t)
 	socketPath := filepath.Join(tmpDir, "ssh.sock")
 
 	// Create a mock client - we won't actually use it for this test
@@ -69,7 +86,7 @@ func TestServer_StartStop(t *testing.T) {
 }
 
 func TestServer_StaleSocketRemoval(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := privateTempDir(t)
 	socketPath := filepath.Join(tmpDir, "ssh.sock")
 
 	// Create a server, start it, then stop it without removing the socket manually
@@ -122,7 +139,7 @@ func TestServer_StaleSocketRemoval(t *testing.T) {
 }
 
 func TestServer_NotSocketError(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := privateTempDir(t)
 	socketPath := filepath.Join(tmpDir, "ssh.sock")
 
 	// Create a regular file (not a socket)
@@ -152,7 +169,7 @@ func TestServer_NotSocketError(t *testing.T) {
 }
 
 func TestServer_SocketInUse(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := privateTempDir(t)
 	socketPath := filepath.Join(tmpDir, "ssh.sock")
 
 	client := bitwarden.NewClient(8087)
@@ -248,42 +265,220 @@ func TestServer_Start_RejectsWrongOwnerSocketDir(t *testing.T) {
 	t.Skip("Skipping test - cannot reliably create directory with different owner in unit test")
 }
 
-func TestServer_Start_FixesWorldWritableSocketDir(t *testing.T) {
-	tmpDir := t.TempDir()
-	socketDir := filepath.Join(tmpDir, "world-writable")
-	// Create directory with world-writable permissions
-	if err := os.MkdirAll(socketDir, 0777); err != nil {
-		t.Fatalf("Failed to create socket directory: %v", err)
+func TestServer_Start_RejectsExistingWorldWritableDir(t *testing.T) {
+	// Arrange
+	inputDir := filepath.Join(t.TempDir(), "world-writable")
+	if err := os.Mkdir(inputDir, 0700); err != nil {
+		t.Fatalf("Mkdir() error = %v", err)
 	}
+	if err := os.Chmod(inputDir, 0777); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	server := NewServer(filepath.Join(inputDir, "ssh.sock"), nil)
 
-	// Verify it was created with world-writable permissions
-	fi, err := os.Stat(socketDir)
+	// Act
+	actualErr := server.Start(context.Background())
+
+	// Assert
+	if actualErr == nil {
+		server.Stop()
+	}
+	if !errors.Is(actualErr, ErrInsecureSocketDir) {
+		t.Errorf("Start() error = %v, want ErrInsecureSocketDir", actualErr)
+	}
+	fi, err := os.Stat(inputDir)
 	if err != nil {
-		t.Fatalf("Failed to stat socket directory: %v", err)
+		t.Fatalf("Stat() error = %v", err)
 	}
-	if fi.Mode().Perm()&0077 == 0 {
-		t.Skip("Directory permissions were already restricted by umask")
+	if actualPerm := fi.Mode().Perm(); actualPerm != 0777 {
+		t.Errorf("dir perm = %04o, want 0777 (unchanged)", actualPerm)
 	}
+}
 
-	socketPath := filepath.Join(socketDir, "ssh.sock")
-	client := bitwarden.NewClient(8087)
-	server := NewServer(socketPath, client)
+func TestServer_Start_CreatesDir0700(t *testing.T) {
+	// Arrange
+	inputDir := filepath.Join(t.TempDir(), "missing")
+	server := NewServer(filepath.Join(inputDir, "ssh.sock"), nil)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Act
+	err := server.Start(context.Background())
 
-	// Server should start successfully by fixing permissions
-	if err := server.Start(ctx); err != nil {
-		t.Fatalf("Start() should fix world-writable permissions and succeed: %v", err)
-	}
-	server.Stop()
-
-	// Verify permissions were fixed
-	fi, err = os.Stat(socketDir)
+	// Assert
 	if err != nil {
-		t.Fatalf("Failed to stat socket directory after Start: %v", err)
+		t.Fatalf("Start() error = %v", err)
 	}
-	if fi.Mode().Perm()&0077 != 0 {
-		t.Errorf("Directory permissions should be restricted to 0700, got: %04o", fi.Mode().Perm())
+	defer server.Stop()
+	fi, err := os.Stat(inputDir)
+	if err != nil {
+		t.Fatalf("Stat() error = %v", err)
+	}
+	if actualPerm := fi.Mode().Perm(); actualPerm != 0700 {
+		t.Errorf("dir perm = %04o, want 0700", actualPerm)
+	}
+}
+
+func stopWithin(t *testing.T, server *Server, timeout time.Duration) {
+	t.Helper()
+	stopped := make(chan struct{})
+	go func() {
+		server.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(timeout):
+		t.Fatalf("Stop() did not return within %v", timeout)
+	}
+}
+
+func TestServer_StopWithOpenConnection(t *testing.T) {
+	// Arrange
+	socketPath := filepath.Join(privateTempDir(t), "ssh.sock")
+	server := NewServer(socketPath, nil)
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("Dial() error = %v", err)
+	}
+	defer conn.Close()
+
+	// Act / Assert
+	stopWithin(t, server, 2*time.Second)
+}
+
+type blockingListClient struct {
+	mockBitwardenClient
+	listStarted chan struct{}
+	once        sync.Once
+}
+
+func (c *blockingListClient) ListItems(ctx context.Context) ([]bitwarden.Item, error) {
+	c.once.Do(func() { close(c.listStarted) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestServer_StopWhileKeyringBlocked(t *testing.T) {
+	// Arrange
+	socketPath := filepath.Join(privateTempDir(t), "ssh.sock")
+	mockClient := &blockingListClient{listStarted: make(chan struct{})}
+	server := NewServer(socketPath, nil)
+	server.keyring = NewKeyring(mockClient)
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("Dial() error = %v", err)
+	}
+	defer conn.Close()
+	go agent.NewClient(conn).List()
+	select {
+	case <-mockClient.listStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListItems was not called")
+	}
+
+	// Act / Assert
+	stopWithin(t, server, 2*time.Second)
+}
+
+type fakeListener struct {
+	mu        sync.Mutex
+	calls     []time.Time
+	failures  int
+	closedErr error
+}
+
+func (l *fakeListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, time.Now())
+	if len(l.calls) <= l.failures {
+		return nil, errors.New("temporary accept failure")
+	}
+	return nil, l.closedErr
+}
+
+func (l *fakeListener) Close() error   { return nil }
+func (l *fakeListener) Addr() net.Addr { return &net.UnixAddr{Name: "fake", Net: "unix"} }
+
+func TestAcceptLoop_BackoffAndClosed(t *testing.T) {
+	// Arrange
+	mockListener := &fakeListener{failures: 3, closedErr: fmt.Errorf("accept: %w", net.ErrClosed)}
+	server := NewServer("", nil)
+	server.done = make(chan struct{})
+	server.conns = make(map[net.Conn]struct{})
+	server.wg.Add(1)
+	returned := make(chan struct{})
+
+	// Act
+	go func() {
+		server.acceptLoop(context.Background(), mockListener)
+		close(returned)
+	}()
+
+	// Assert
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		close(server.done)
+		t.Fatal("acceptLoop did not return after net.ErrClosed")
+	}
+	mockListener.mu.Lock()
+	defer mockListener.mu.Unlock()
+	actualCalls := mockListener.calls
+	if len(actualCalls) != 4 {
+		t.Fatalf("Accept calls = %d, want 4", len(actualCalls))
+	}
+	if gap := actualCalls[1].Sub(actualCalls[0]); gap < 5*time.Millisecond {
+		t.Errorf("gap(1->2) = %v, want >= 5ms", gap)
+	}
+	if gap := actualCalls[2].Sub(actualCalls[1]); gap < 10*time.Millisecond {
+		t.Errorf("gap(2->3) = %v, want >= 10ms", gap)
+	}
+}
+
+func TestNewServer_PurgesKeyringWhenClientObservesLock(t *testing.T) {
+	// Arrange
+	mockServe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"success":true,"data":{"template":{"status":"locked"}}}`)
+	}))
+	defer mockServe.Close()
+	serveURL, err := url.Parse(mockServe.URL)
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+	port, err := strconv.Atoi(serveURL.Port())
+	if err != nil {
+		t.Fatalf("Atoi() error = %v", err)
+	}
+	client := bitwarden.NewClient(port)
+	client.SetAutoUnlock(false)
+	server := NewServer(filepath.Join(t.TempDir(), "ssh.sock"), client)
+	inputItem, _ := newED25519KeyItem(t, "key1")
+	inputSigner, err := ParseSSHKey(&inputItem)
+	if err != nil {
+		t.Fatalf("ParseSSHKey() error = %v", err)
+	}
+	server.keyring.mu.Lock()
+	server.keyring.keys = []*SSHKeyItem{{ID: inputItem.ID, Name: inputItem.Name, Signer: inputSigner}}
+	server.keyring.loadedAt = time.Now()
+	server.keyring.mu.Unlock()
+
+	// Act
+	locked, err := client.IsLocked(context.Background())
+
+	// Assert
+	if err != nil || !locked {
+		t.Fatalf("IsLocked() = %v, %v; want true, nil", locked, err)
+	}
+	server.keyring.mu.RLock()
+	defer server.keyring.mu.RUnlock()
+	if len(server.keyring.keys) != 0 || !server.keyring.loadedAt.IsZero() {
+		t.Errorf("keyring cache not purged: keys = %d, loadedAt = %v", len(server.keyring.keys), server.keyring.loadedAt)
 	}
 }

@@ -2,12 +2,15 @@ package ssh
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/crypto/ssh/agent"
 
@@ -27,14 +30,23 @@ type Server struct {
 	started    bool                  // tracks if server is running
 	conns      map[net.Conn]struct{} // active connections
 	connsMu    sync.Mutex            // protects conns map
+	cancel     context.CancelFunc    // cancels the context used by keyring calls
 }
 
 // NewServer creates a new SSH agent server.
 func NewServer(socketPath string, client *bitwarden.Client) *Server {
-	return &Server{
+	s := &Server{
 		socketPath: socketPath,
 		keyring:    NewKeyring(client),
 	}
+	if client != nil {
+		client.OnLockStateChange(func(locked bool) {
+			if locked {
+				s.keyring.Purge()
+			}
+		})
+	}
+	return s
 }
 
 // SetDebug enables or disables debug logging.
@@ -64,13 +76,15 @@ func (s *Server) Start(ctx context.Context) error {
 
 	// Create socket directory if needed
 	socketDir := filepath.Dir(s.socketPath)
+	_, statErr := os.Lstat(socketDir)
+	created := errors.Is(statErr, fs.ErrNotExist)
 	if err := os.MkdirAll(socketDir, 0700); err != nil {
 		return fmt.Errorf("failed to create socket directory: %w", err)
 	}
 
 	// Security validation: ensure socket directory is not a symlink, is owned by current user,
 	// and has restrictive permissions
-	if err := validateSocketDir(socketDir); err != nil {
+	if err := validateSocketDir(socketDir, created); err != nil {
 		return err
 	}
 
@@ -111,19 +125,24 @@ func (s *Server) Start(ctx context.Context) error {
 		logging.L.With("component", "ssh-agent").Info("listening on socket", "path", s.socketPath)
 	}
 
+	serverCtx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.keyring.setContext(serverCtx)
+
 	// Start accepting connections
 	s.wg.Add(1)
-	go s.acceptLoop(ctx)
+	go s.acceptLoop(serverCtx, listener)
 
 	s.started = true
 	return nil
 }
 
 // validateSocketDir validates that the socket directory is secure:
-// - Not a symlink (to prevent symlink attacks)
-// - Owned by the current user
-// - Has restrictive permissions (no world/group access)
-func validateSocketDir(dir string) error {
+//   - Not a symlink (to prevent symlink attacks)
+//   - Owned by the current user
+//   - Has restrictive permissions (no world/group access); permissions are only
+//     fixed on a directory that was just created
+func validateSocketDir(dir string, created bool) error {
 	// Lstat to check if it's a symlink
 	fi, err := os.Lstat(dir)
 	if err != nil {
@@ -149,7 +168,9 @@ func validateSocketDir(dir string) error {
 	// Check permissions - reject if world or group has any access
 	perm := fi.Mode().Perm()
 	if perm&0077 != 0 {
-		// Try to fix permissions first
+		if !created {
+			return fmt.Errorf("%w: %s has permissions %04o", ErrInsecureSocketDir, dir, perm)
+		}
 		if err := os.Chmod(dir, 0700); err != nil {
 			return fmt.Errorf("%w: %s has permissions %04o and chmod failed: %w", ErrInsecureSocketDir, dir, perm, err)
 		}
@@ -166,39 +187,62 @@ func validateSocketDir(dir string) error {
 	return nil
 }
 
+const (
+	acceptBackoffMin = 5 * time.Millisecond
+	acceptBackoffMax = time.Second
+)
+
 // acceptLoop accepts incoming connections and spawns handlers.
-func (s *Server) acceptLoop(ctx context.Context) {
+func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
 	defer s.wg.Done()
 
+	var delay time.Duration
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
-			// Check if we're shutting down
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if s.debug {
+				logging.L.With("component", "ssh-agent").Warn("accept error", "error", err)
+			}
+			if delay == 0 {
+				delay = acceptBackoffMin
+			} else {
+				delay = min(delay*2, acceptBackoffMax)
+			}
+			timer := time.NewTimer(delay)
 			select {
 			case <-s.done:
+				timer.Stop()
 				return
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			default:
-				if s.debug {
-					logging.L.With("component", "ssh-agent").Warn("accept error", "error", err)
-				}
-				continue
+			case <-timer.C:
 			}
+			continue
 		}
+		delay = 0
 
+		s.connsMu.Lock()
+		select {
+		case <-s.done:
+			s.connsMu.Unlock()
+			conn.Close()
+			return
+		default:
+		}
+		s.conns[conn] = struct{}{}
 		s.wg.Add(1)
+		s.connsMu.Unlock()
+
 		go s.handleConnection(conn)
 	}
 }
 
 // handleConnection handles a single SSH agent connection.
 func (s *Server) handleConnection(conn net.Conn) {
-	// Track this connection
-	s.connsMu.Lock()
-	s.conns[conn] = struct{}{}
-	s.connsMu.Unlock()
-
 	defer func() {
 		s.connsMu.Lock()
 		delete(s.conns, conn)
@@ -235,6 +279,10 @@ func (s *Server) Stop() error {
 		// Already closed
 	default:
 		close(s.done)
+	}
+
+	if s.cancel != nil {
+		s.cancel()
 	}
 
 	// Close listener to stop accepting new connections

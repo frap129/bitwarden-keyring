@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"slices"
 	"sync"
+	"time"
 
 	cryptossh "golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -14,18 +16,26 @@ import (
 	"github.com/joe/bitwarden-keyring/internal/logging"
 )
 
+const keyCacheTTL = 30 * time.Second
+
 // Keyring implements the agent.Agent interface using Bitwarden as the key store.
 type Keyring struct {
-	client BitwardenClient
-	mu     sync.RWMutex
-	keys   []*SSHKeyItem // cached keys
-	debug  bool          // enable debug logging
+	client   BitwardenClient
+	mu       sync.RWMutex
+	keys     []*SSHKeyItem       // cached keys, including hidden ones
+	loadedAt time.Time           // when keys was last loaded from the vault
+	hidden   map[string]struct{} // public key blobs removed via ssh-add -d
+	purgeGen uint64              // incremented by Purge to discard in-flight refreshes
+	ctx      context.Context
+	debug    bool // enable debug logging
 }
 
 // NewKeyring creates a new Keyring backed by the given Bitwarden client.
 func NewKeyring(client BitwardenClient) *Keyring {
 	return &Keyring{
 		client: client,
+		hidden: make(map[string]struct{}),
+		ctx:    context.Background(),
 	}
 }
 
@@ -34,11 +44,41 @@ func (k *Keyring) SetDebug(debug bool) {
 	k.debug = debug
 }
 
-// refreshKeys reloads the SSH keys from Bitwarden.
-func (k *Keyring) refreshKeys(ctx context.Context) error {
+func (k *Keyring) setContext(ctx context.Context) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.ctx = ctx
+}
+
+func (k *Keyring) context() context.Context {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	if k.ctx == nil {
+		return context.Background()
+	}
+	return k.ctx
+}
+
+// Purge drops all cached keys and forgets removed (hidden) keys.
+func (k *Keyring) Purge() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.keys = nil
+	k.loadedAt = time.Time{}
+	k.hidden = make(map[string]struct{})
+	k.purgeGen++
+}
+
+// refreshKeys reloads the SSH keys from Bitwarden and returns all of them,
+// including hidden keys.
+func (k *Keyring) refreshKeys(ctx context.Context) ([]*SSHKeyItem, error) {
+	k.mu.RLock()
+	gen := k.purgeGen
+	k.mu.RUnlock()
+
 	result, err := ListSSHKeys(ctx, k.client)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Log parse errors in debug mode
@@ -49,34 +89,66 @@ func (k *Keyring) refreshKeys(ctx context.Context) error {
 	}
 
 	k.mu.Lock()
-	k.keys = result.Keys
+	if gen == k.purgeGen {
+		k.keys = result.Keys
+		k.loadedAt = time.Now()
+	}
 	k.mu.Unlock()
 
-	return nil
+	return result.Keys, nil
 }
 
-// List returns the identities known to the agent.
-func (k *Keyring) List() ([]*agent.Key, error) {
-	ctx := context.Background()
+// cachedKeys returns the visible (not hidden) keys, served from cache while fresh.
+func (k *Keyring) cachedKeys(ctx context.Context, force bool) ([]*SSHKeyItem, error) {
+	if !force {
+		k.mu.RLock()
+		if !k.loadedAt.IsZero() && time.Since(k.loadedAt) < keyCacheTTL {
+			visible := k.visibleLocked(k.keys)
+			k.mu.RUnlock()
+			return visible, nil
+		}
+		k.mu.RUnlock()
+	}
 
-	// Refresh keys from Bitwarden (client handles auto-unlock)
-	if err := k.refreshKeys(ctx); err != nil {
+	all, err := k.refreshKeys(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to refresh keys: %w", err)
 	}
 
 	k.mu.RLock()
 	defer k.mu.RUnlock()
+	return k.visibleLocked(all), nil
+}
 
-	var agentKeys []*agent.Key
-	for _, key := range k.keys {
+// visibleLocked filters out hidden keys. Caller must hold k.mu.
+func (k *Keyring) visibleLocked(all []*SSHKeyItem) []*SSHKeyItem {
+	visible := make([]*SSHKeyItem, 0, len(all))
+	for _, key := range all {
 		if key.Signer == nil {
 			continue
 		}
+		if _, hidden := k.hidden[string(key.Signer.PublicKey().Marshal())]; hidden {
+			continue
+		}
+		visible = append(visible, key)
+	}
+	return visible
+}
+
+// List returns the identities known to the agent.
+func (k *Keyring) List() ([]*agent.Key, error) {
+	keys, err := k.cachedKeys(k.context(), false)
+	if err != nil {
+		return nil, err
+	}
+
+	agentKeys := make([]*agent.Key, 0, len(keys))
+	for _, key := range keys {
 		pubKey := key.Signer.PublicKey()
 		agentKeys = append(agentKeys, &agent.Key{
 			Format:  pubKey.Type(),
 			Blob:    pubKey.Marshal(),
-			Comment: key.Item.Name,
+			Comment: key.Name,
 		})
 	}
 
@@ -91,51 +163,40 @@ func (k *Keyring) Sign(key cryptossh.PublicKey, data []byte) (*cryptossh.Signatu
 
 // SignWithFlags signs data with the specified flags.
 func (k *Keyring) SignWithFlags(key cryptossh.PublicKey, data []byte, flags agent.SignatureFlags) (*cryptossh.Signature, error) {
-	ctx := context.Background()
+	ctx := k.context()
 
-	// Refresh keys if cache is empty (client handles auto-unlock)
-	k.mu.RLock()
-	needsRefresh := len(k.keys) == 0
-	k.mu.RUnlock()
-
-	if needsRefresh {
-		if err := k.refreshKeys(ctx); err != nil {
-			return nil, fmt.Errorf("failed to refresh keys: %w", err)
-		}
+	if locked, err := k.client.IsLocked(ctx); err != nil || locked {
+		k.Purge()
 	}
 
-	k.mu.RLock()
-	sshKey, found := FindSSHKeyByPublicKey(k.keys, key)
-	k.mu.RUnlock()
-
-	// If not found, try refreshing once and retry
+	keys, err := k.cachedKeys(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	sshKey, found := FindSSHKeyByPublicKey(keys, key)
 	if !found {
-		if err := k.refreshKeys(ctx); err != nil {
-			return nil, fmt.Errorf("failed to refresh keys: %w", err)
+		keys, err = k.cachedKeys(ctx, true)
+		if err != nil {
+			return nil, err
 		}
-		k.mu.RLock()
-		sshKey, found = FindSSHKeyByPublicKey(k.keys, key)
-		k.mu.RUnlock()
+		sshKey, found = FindSSHKeyByPublicKey(keys, key)
 		if !found {
 			return nil, ErrKeyNotFound
 		}
 	}
 
-	// Handle signature algorithm based on flags
-	var algo string
-	switch {
-	case flags&agent.SignatureFlagRsaSha256 != 0:
-		algo = cryptossh.KeyAlgoRSASHA256
-	case flags&agent.SignatureFlagRsaSha512 != 0:
-		algo = cryptossh.KeyAlgoRSASHA512
-	default:
-		algo = ""
-	}
-
-	// Use AlgorithmSigner if available and algorithm is specified
-	if algo != "" {
-		if algSigner, ok := sshKey.Signer.(cryptossh.AlgorithmSigner); ok {
-			return algSigner.SignWithAlgorithm(rand.Reader, data, algo)
+	if sshKey.Signer.PublicKey().Type() == cryptossh.KeyAlgoRSA {
+		var algo string
+		switch {
+		case flags&agent.SignatureFlagRsaSha256 != 0:
+			algo = cryptossh.KeyAlgoRSASHA256
+		case flags&agent.SignatureFlagRsaSha512 != 0:
+			algo = cryptossh.KeyAlgoRSASHA512
+		}
+		if algo != "" {
+			if algSigner, ok := sshKey.Signer.(cryptossh.AlgorithmSigner); ok {
+				return algSigner.SignWithAlgorithm(rand.Reader, data, algo)
+			}
 		}
 	}
 
@@ -143,35 +204,36 @@ func (k *Keyring) SignWithFlags(key cryptossh.PublicKey, data []byte, flags agen
 }
 
 // Add adds a key to the agent by creating an SSH key item in Bitwarden.
-// Note: The LifetimeSecs and ConfirmBeforeUse fields are ignored as Bitwarden
-// does not support these options.
+// If the key already exists in the vault it is made visible again.
 func (k *Keyring) Add(key agent.AddedKey) error {
+	if key.LifetimeSecs != 0 || key.ConfirmBeforeUse || len(key.ConstraintExtensions) > 0 || key.Certificate != nil {
+		return ErrUnsupportedConstraint
+	}
 	if key.PrivateKey == nil {
 		return fmt.Errorf("private key is required")
 	}
 
-	ctx := context.Background()
+	ctx := k.context()
 
 	// Create a signer from the private key to get the public key
 	signer, err := cryptossh.NewSignerFromKey(key.PrivateKey)
 	if err != nil {
 		return fmt.Errorf("failed to create signer from key: %w", err)
 	}
+	pubKey := signer.PublicKey()
+	fingerprint := cryptossh.FingerprintSHA256(pubKey)
 
-	// Check for duplicate by fingerprint
-	fingerprint := cryptossh.FingerprintSHA256(signer.PublicKey())
+	k.mu.RLock()
+	gen := k.purgeGen
+	k.mu.RUnlock()
 
-	// Refresh keys and check for existing key with same fingerprint (client handles auto-unlock)
-	if err := k.refreshKeys(ctx); err != nil {
+	all, err := k.refreshKeys(ctx)
+	if err != nil {
 		return fmt.Errorf("failed to refresh keys: %w", err)
 	}
 
-	k.mu.RLock()
-	_, found := FindSSHKeyByPublicKey(k.keys, signer.PublicKey())
-	k.mu.RUnlock()
-
-	if found {
-		// Key already exists, return success (idempotent)
+	if _, found := FindSSHKeyByPublicKey(all, pubKey); found {
+		k.unhide(pubKey)
 		if k.debug {
 			logging.L.With("component", "ssh-agent").Info("key already exists, skipping", "fingerprint", fingerprint)
 		}
@@ -184,22 +246,18 @@ func (k *Keyring) Add(key agent.AddedKey) error {
 		return fmt.Errorf("failed to marshal private key: %w", err)
 	}
 
-	// Format the public key
-	publicKeyStr := formatAuthorizedKey(signer.PublicKey(), key.Comment)
-
 	// Determine the item name
 	name := key.Comment
 	if name == "" {
 		name = fingerprint
 	}
 
-	// Create the Bitwarden item (client handles auto-unlock)
 	req := bitwarden.CreateItemRequest{
 		Type: bitwarden.ItemTypeSSHKey,
 		Name: name,
 		SSHKey: &bitwarden.SSHKey{
 			PrivateKey:     string(privateKeyPEM),
-			PublicKey:      publicKeyStr,
+			PublicKey:      formatAuthorizedKey(pubKey, key.Comment),
 			KeyFingerprint: fingerprint,
 		},
 	}
@@ -209,12 +267,17 @@ func (k *Keyring) Add(key agent.AddedKey) error {
 		return fmt.Errorf("failed to create SSH key item: %w", err)
 	}
 
-	// Add to cache
 	k.mu.Lock()
-	k.keys = append(k.keys, &SSHKeyItem{
-		Item:   createdItem,
-		Signer: signer,
-	})
+	if gen == k.purgeGen {
+		if _, cached := FindSSHKeyByPublicKey(k.keys, pubKey); !cached {
+			k.keys = append(k.keys, &SSHKeyItem{
+				ID:     createdItem.ID,
+				Name:   createdItem.Name,
+				Signer: signer,
+			})
+		}
+		delete(k.hidden, string(pubKey.Marshal()))
+	}
 	k.mu.Unlock()
 
 	if k.debug {
@@ -224,50 +287,45 @@ func (k *Keyring) Add(key agent.AddedKey) error {
 	return nil
 }
 
-// Remove removes a key from the agent by deleting the SSH key item from Bitwarden.
+func (k *Keyring) unhide(pubKey cryptossh.PublicKey) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.hidden, string(pubKey.Marshal()))
+}
+
+// Remove evicts a key from the agent until the vault is locked or the key is
+// added again. It never deletes the item from Bitwarden.
 func (k *Keyring) Remove(key cryptossh.PublicKey) error {
 	if key == nil {
 		return fmt.Errorf("public key is required")
 	}
 
-	ctx := context.Background()
-
-	// Refresh keys from Bitwarden (client handles auto-unlock)
-	if err := k.refreshKeys(ctx); err != nil {
-		return fmt.Errorf("failed to refresh keys: %w", err)
-	}
-
-	// Find the key in cache
 	k.mu.RLock()
-	sshKey, found := FindSSHKeyByPublicKey(k.keys, key)
+	gen := k.purgeGen
 	k.mu.RUnlock()
 
+	keys, err := k.cachedKeys(k.context(), false)
+	if err != nil {
+		return err
+	}
+
+	sshKey, found := FindSSHKeyByPublicKey(keys, key)
 	if !found {
 		return ErrKeyNotFound
 	}
 
-	// Delete from Bitwarden
-	if err := k.client.DeleteItem(ctx, sshKey.Item.ID); err != nil {
-		return fmt.Errorf("failed to delete SSH key item: %w", err)
-	}
-
-	// Remove from cache
-	k.mu.Lock()
 	targetBlob := key.Marshal()
-	newKeys := make([]*SSHKeyItem, 0, len(k.keys)-1)
-	for _, cachedKey := range k.keys {
-		if cachedKey.Signer != nil {
-			keyBlob := cachedKey.Signer.PublicKey().Marshal()
-			if !bytes.Equal(keyBlob, targetBlob) {
-				newKeys = append(newKeys, cachedKey)
-			}
-		}
+	k.mu.Lock()
+	if gen == k.purgeGen {
+		k.hidden[string(targetBlob)] = struct{}{}
+		k.keys = slices.DeleteFunc(k.keys, func(cached *SSHKeyItem) bool {
+			return cached.Signer != nil && bytes.Equal(cached.Signer.PublicKey().Marshal(), targetBlob)
+		})
 	}
-	k.keys = newKeys
 	k.mu.Unlock()
 
 	if k.debug {
-		logging.L.With("component", "ssh-agent").Info("removed key", "fingerprint", cryptossh.FingerprintSHA256(key), "item_id", sshKey.Item.ID)
+		logging.L.With("component", "ssh-agent").Info("removed key from agent", "fingerprint", cryptossh.FingerprintSHA256(key), "item_id", sshKey.ID)
 	}
 
 	return nil
@@ -291,15 +349,11 @@ func (k *Keyring) RemoveAll() error {
 // locking rather than passphrase-based agent locking as used by ssh-agent.
 // When the Bitwarden vault is locked, the agent cannot access any keys.
 func (k *Keyring) Lock(passphrase []byte) error {
-	ctx := context.Background()
-	if err := k.client.Lock(ctx); err != nil {
+	err := k.client.Lock(k.context())
+	k.Purge()
+	if err != nil {
 		return fmt.Errorf("failed to lock vault: %w", err)
 	}
-
-	k.mu.Lock()
-	k.keys = nil
-	k.mu.Unlock()
-
 	return nil
 }
 
@@ -310,28 +364,20 @@ func (k *Keyring) Lock(passphrase []byte) error {
 // for the master password if the vault is locked (via SessionManager).
 // This differs from ssh-agent's passphrase-based locking.
 func (k *Keyring) Unlock(passphrase []byte) error {
-	ctx := context.Background()
-	// Just refresh keys - the client handles auto-unlock transparently
-	return k.refreshKeys(ctx)
+	_, err := k.refreshKeys(k.context())
+	return err
 }
 
 // Signers returns signers for all available keys.
 func (k *Keyring) Signers() ([]cryptossh.Signer, error) {
-	ctx := context.Background()
-
-	// Refresh keys from Bitwarden (client handles auto-unlock)
-	if err := k.refreshKeys(ctx); err != nil {
-		return nil, fmt.Errorf("failed to refresh keys: %w", err)
+	keys, err := k.cachedKeys(k.context(), false)
+	if err != nil {
+		return nil, err
 	}
 
-	k.mu.RLock()
-	defer k.mu.RUnlock()
-
-	var signers []cryptossh.Signer
-	for _, key := range k.keys {
-		if key.Signer != nil {
-			signers = append(signers, key.Signer)
-		}
+	signers := make([]cryptossh.Signer, 0, len(keys))
+	for _, key := range keys {
+		signers = append(signers, key.Signer)
 	}
 
 	return signers, nil

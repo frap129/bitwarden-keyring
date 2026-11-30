@@ -19,7 +19,7 @@ import (
 type BitwardenClient interface {
 	ListItems(ctx context.Context) ([]bitwarden.Item, error)
 	CreateItem(ctx context.Context, req bitwarden.CreateItemRequest) (*bitwarden.Item, error)
-	DeleteItem(ctx context.Context, id string) error
+	IsLocked(ctx context.Context) (bool, error)
 	Lock(ctx context.Context) error
 	Unlock(ctx context.Context, password string) (string, error)
 }
@@ -34,9 +34,10 @@ func DefaultSocketPath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("bitwarden-keyring-%d", os.Geteuid()), "ssh.sock")
 }
 
-// SSHKeyItem wraps a Bitwarden item with its parsed SSH key signer.
+// SSHKeyItem holds the identifying fields of a Bitwarden SSH key item and its parsed signer.
 type SSHKeyItem struct {
-	Item   *bitwarden.Item
+	ID     string
+	Name   string
 	Signer cryptossh.Signer
 }
 
@@ -73,6 +74,8 @@ var (
 	// in Bitwarden should not be mass-deleted through the agent interface.
 	// Callers should delete keys individually via Remove() instead.
 	ErrRemoveAllNotSupported = errors.New("ssh-add -D (remove all) is not supported")
+
+	ErrUnsupportedConstraint = errors.New("key constraints (lifetime, confirm, extensions, certificates) are not supported")
 
 	ErrInvalidKey        = errors.New("invalid ssh key format")
 	ErrSocketExists      = errors.New("socket already exists")

@@ -81,7 +81,8 @@ func ListSSHKeys(ctx context.Context, client ItemLister) (*ListSSHKeysResult, er
 		}
 
 		result.Keys = append(result.Keys, &SSHKeyItem{
-			Item:   item,
+			ID:     item.ID,
+			Name:   item.Name,
 			Signer: signer,
 		})
 	}

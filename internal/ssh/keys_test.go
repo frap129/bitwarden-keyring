@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"strings"
@@ -177,7 +178,8 @@ func TestFindSSHKeyByPublicKey(t *testing.T) {
 
 	keys := []*SSHKeyItem{
 		{
-			Item:   item,
+			ID:     item.ID,
+			Name:   item.Name,
 			Signer: signer,
 		},
 	}
@@ -187,8 +189,8 @@ func TestFindSSHKeyByPublicKey(t *testing.T) {
 	if !ok {
 		t.Error("FindSSHKeyByPublicKey() should find matching key")
 	}
-	if found.Item.ID != "test-id" {
-		t.Errorf("FindSSHKeyByPublicKey() found wrong key, got ID = %v", found.Item.ID)
+	if found.ID != "test-id" {
+		t.Errorf("FindSSHKeyByPublicKey() found wrong key, got ID = %v", found.ID)
 	}
 
 	// Test with empty keys list
@@ -297,5 +299,37 @@ func TestFormatAuthorizedKey_WithoutComment(t *testing.T) {
 	parts := strings.Fields(result)
 	if len(parts) != 2 {
 		t.Errorf("formatAuthorizedKey() without comment should have 2 parts, got %d: %v", len(parts), parts)
+	}
+}
+
+type mockItemLister struct {
+	items []bitwarden.Item
+}
+
+func (m *mockItemLister) ListItems(context.Context) ([]bitwarden.Item, error) {
+	return m.items, nil
+}
+
+func TestListSSHKeys_CopiesIDAndName(t *testing.T) {
+	// Arrange
+	mockLister := &mockItemLister{items: []bitwarden.Item{{
+		ID:     "id-1",
+		Name:   "name-1",
+		Type:   bitwarden.ItemTypeSSHKey,
+		SSHKey: &bitwarden.SSHKey{PrivateKey: testED25519PrivateKey},
+	}}}
+
+	// Act
+	actualResult, err := ListSSHKeys(context.Background(), mockLister)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("ListSSHKeys() error = %v", err)
+	}
+	if len(actualResult.Keys) != 1 {
+		t.Fatalf("keys = %d, want 1", len(actualResult.Keys))
+	}
+	if actualResult.Keys[0].ID != "id-1" || actualResult.Keys[0].Name != "name-1" {
+		t.Errorf("key = {%q, %q}, want {id-1, name-1}", actualResult.Keys[0].ID, actualResult.Keys[0].Name)
 	}
 }
