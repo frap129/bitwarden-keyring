@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -308,7 +309,7 @@ func makeServeHealthy(c *Client) {
 	defer c.mu.Unlock()
 	c.serveCmd = &exec.Cmd{} // Non-nil indicates serve was started
 	c.servePID = 12345       // Fake PID
-	c.serveDone = make(chan error, 1)
+	c.serveExited = make(chan struct{})
 	c.serveErr = nil
 }
 
@@ -1350,107 +1351,6 @@ func TestAPIError_DebugDetails_ReturnsSanitizedDetails(t *testing.T) {
 	}
 }
 
-func TestLogHTTPBodySnippet_TruncatesLongBody(t *testing.T) {
-	// Create a body longer than 512 bytes
-	longBody := strings.Repeat("x", 600)
-
-	snippet := logHTTPBodySnippet("test", longBody)
-
-	// Should be truncated and capped at 512 bytes
-	if len(snippet) > 512 {
-		t.Errorf("logHTTPBodySnippet length = %d, want <= 512", len(snippet))
-	}
-
-	// Should contain truncation indicator
-	if !strings.Contains(snippet, "[truncated") {
-		t.Error("logHTTPBodySnippet missing [truncated indicator")
-	}
-}
-
-func TestLogHTTPBodySnippet_RedactsPassword(t *testing.T) {
-	body := `{"password":"secret123","username":"user"}`
-
-	snippet := logHTTPBodySnippet("test", body)
-
-	// Should redact password value
-	if strings.Contains(snippet, "secret123") {
-		t.Error("logHTTPBodySnippet failed to redact password")
-	}
-
-	// Should keep username
-	if !strings.Contains(snippet, "username") {
-		t.Error("logHTTPBodySnippet over-redacted username field")
-	}
-}
-
-func TestLogHTTPBodySnippet_RedactsToken(t *testing.T) {
-	body := `{"token":"abc123def456","data":"public"}`
-
-	snippet := logHTTPBodySnippet("test", body)
-
-	if strings.Contains(snippet, "abc123") {
-		t.Error("logHTTPBodySnippet failed to redact token")
-	}
-
-	if !strings.Contains(snippet, "data") {
-		t.Error("logHTTPBodySnippet over-redacted data field")
-	}
-}
-
-func TestLogHTTPBodySnippet_RedactsSession(t *testing.T) {
-	body := `{"session":"sessionkey123","public":"value"}`
-
-	snippet := logHTTPBodySnippet("test", body)
-
-	if strings.Contains(snippet, "sessionkey123") {
-		t.Error("logHTTPBodySnippet failed to redact session")
-	}
-}
-
-func TestLogHTTPBodySnippet_RedactsAuthorization(t *testing.T) {
-	body := `{"authorization":"Bearer token123","action":"list"}`
-
-	snippet := logHTTPBodySnippet("test", body)
-
-	if strings.Contains(snippet, "token123") {
-		t.Error("logHTTPBodySnippet failed to redact authorization")
-	}
-}
-
-func TestLogHTTPBodySnippet_RedactsRaw(t *testing.T) {
-	body := `{"raw":"sensitive_raw_data","name":"test"}`
-
-	snippet := logHTTPBodySnippet("test", body)
-
-	if strings.Contains(snippet, "sensitive_raw_data") {
-		t.Error("logHTTPBodySnippet failed to redact raw")
-	}
-}
-
-func TestLogHTTPBodySnippet_RedactsKey(t *testing.T) {
-	body := `{"key":"secret_key_123","id":"public_id"}`
-
-	snippet := logHTTPBodySnippet("test", body)
-
-	if strings.Contains(snippet, "secret_key") {
-		t.Error("logHTTPBodySnippet failed to redact key")
-	}
-}
-
-func TestLogHTTPBodySnippet_ShortBodyNotTruncated(t *testing.T) {
-	body := "short body"
-
-	snippet := logHTTPBodySnippet("test", body)
-
-	if strings.Contains(snippet, "[truncated") {
-		t.Error("logHTTPBodySnippet truncated short body")
-	}
-
-	if !strings.Contains(snippet, body) {
-		t.Error("logHTTPBodySnippet didn't preserve short body")
-	}
-}
-
 func TestSetDebug_ControlsLogging(t *testing.T) {
 	c := NewClient(8087)
 
@@ -1491,7 +1391,7 @@ func TestServeHealthy_ProcessExited(t *testing.T) {
 
 	// Simulate a process that started but then exited
 	c.mu.Lock()
-	c.serveDone = make(chan error, 1)
+	c.serveExited = make(chan struct{})
 	c.serveErr = errors.New("process exited")
 	c.serveCmd = nil // Process is gone
 	c.servePID = 0
@@ -1547,13 +1447,16 @@ func TestStop_SendsSIGTERM_ThenSIGKILL(t *testing.T) {
 	c.mu.Lock()
 	c.serveCmd = cmd
 	c.servePID = cmd.Process.Pid
-	c.serveDone = make(chan error, 1)
+	c.serveExited = make(chan struct{})
 	c.mu.Unlock()
 
 	// Spawn goroutine to wait for process
 	go func() {
 		err := cmd.Wait()
-		c.serveDone <- err
+		c.mu.Lock()
+		c.serveErr = err
+		c.mu.Unlock()
+		close(c.serveExited)
 	}()
 
 	// Give process time to start
@@ -1601,13 +1504,16 @@ func TestStop_ReapsZombie(t *testing.T) {
 	c.mu.Lock()
 	c.serveCmd = cmd
 	c.servePID = cmd.Process.Pid
-	c.serveDone = make(chan error, 1)
+	c.serveExited = make(chan struct{})
 	c.mu.Unlock()
 
 	// Spawn goroutine to wait
 	go func() {
 		err := cmd.Wait()
-		c.serveDone <- err
+		c.mu.Lock()
+		c.serveErr = err
+		c.mu.Unlock()
+		close(c.serveExited)
 	}()
 
 	// Wait for process to exit
@@ -1618,40 +1524,11 @@ func TestStop_ReapsZombie(t *testing.T) {
 	if err != nil {
 		t.Errorf("Stop() error = %v", err)
 	}
-
-	// Verify serveDone was consumed (reaped)
-	select {
-	case <-c.serveDone:
-		t.Error("serveDone should be consumed after Stop()")
-	default:
-		// Good - channel should be drained
-	}
 }
 
-func TestStartServe_FailClosed_StopsOnReadinessFailure(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping slow test in short mode")
-	}
-
-	// Start a fake bw serve that exits immediately (simulate failure)
-	// We can't easily test this without mocking exec.Command
-	// For now, this test documents the expected behavior
-	t.Skip("TODO: implement with exec.Command mocking or integration test")
-}
-
-func TestStartServe_CancelContextAfterReady_DoesNotStopServe(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping slow test in short mode")
-	}
-
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("python3 not available")
-	}
-
-	// Install a `bw` shim in PATH that implements `bw serve`.
-	shimDir := t.TempDir()
-	bwPath := filepath.Join(shimDir, "bw")
-	shim := `#!/usr/bin/env bash
+// bwServeShimScript implements `bw serve` as a python HTTP server answering
+// /status. BW_SHIM_DELAY delays startup (seconds).
+const bwServeShimScript = `#!/usr/bin/env bash
 set -euo pipefail
 
 if [ "${1:-}" != "serve" ]; then
@@ -1679,6 +1556,8 @@ if [ -z "$port" ]; then
 fi
 
 export BW_SHIM_PORT="$port"
+
+sleep "${BW_SHIM_DELAY:-0}"
 
 exec python3 - <<'PY'
 import http.server
@@ -1712,26 +1591,146 @@ with socketserver.TCPServer((HOST, PORT), Handler) as httpd:
 PY
 `
 
-	if err := os.WriteFile(bwPath, []byte(shim), 0o755); err != nil {
+// installBwShim writes script as an executable `bw` and prepends it to PATH.
+func installBwShim(t *testing.T, script string) {
+	t.Helper()
+	shimDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shimDir, "bw"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write bw shim: %v", err)
 	}
-
 	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
 
-	// Pick a port.
+// freeLocalPort returns a currently unused TCP port on 127.0.0.1.
+func freeLocalPort(t *testing.T) int {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
+	return port
+}
+
+func requireSlowShimTest(t *testing.T) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping slow test in short mode")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+}
+
+func TestStartServe_EarlyExitFailsFast(t *testing.T) {
+	// Arrange
+	if testing.Short() {
+		t.Skip("skipping slow test in short mode")
+	}
+	installBwShim(t, "#!/bin/sh\nexit 3\n")
+	port := freeLocalPort(t)
+	c := NewClient(port)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Act
+	start := time.Now()
+	actualErr := c.StartServe(ctx, port)
+	elapsed := time.Since(start)
+
+	// Assert
+	if actualErr == nil {
+		t.Fatal("StartServe() error = nil, want early-exit error")
+	}
+	if errors.Is(actualErr, context.DeadlineExceeded) {
+		t.Fatalf("StartServe() error = %v, want early-exit error, not deadline", actualErr)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("StartServe() took %v, want < 2s", elapsed)
+	}
+}
+
+func TestStop_ConcurrentCallersReturnPromptly(t *testing.T) {
+	// Arrange
+	requireSlowShimTest(t)
+	installBwShim(t, bwServeShimScript)
+	port := freeLocalPort(t)
+	c := NewClient(port)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.StartServe(ctx, port); err != nil {
+		t.Fatalf("StartServe() error = %v", err)
+	}
+
+	// Act
+	const callers = 2
+	errs := make(chan error, callers)
+	for range callers {
+		go func() { errs <- c.Stop() }()
+	}
+
+	// Assert
+	deadline := time.After(2 * time.Second)
+	for range callers {
+		select {
+		case actualErr := <-errs:
+			if actualErr != nil {
+				t.Errorf("Stop() error = %v, want nil", actualErr)
+			}
+		case <-deadline:
+			t.Fatal("concurrent Stop() did not return within 2s")
+		}
+	}
+}
+
+func TestStartServe_ConcurrentCallerWaitsForReady(t *testing.T) {
+	// Arrange
+	requireSlowShimTest(t)
+	installBwShim(t, bwServeShimScript)
+	t.Setenv("BW_SHIM_DELAY", "0.5")
+	port := freeLocalPort(t)
+	c := NewClient(port)
+	t.Cleanup(func() { _ = c.Stop() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- c.StartServe(ctx, port) }()
+	waitDeadline := time.After(2 * time.Second)
+	for c.ServeExited() == nil {
+		select {
+		case err := <-firstErr:
+			t.Fatalf("first StartServe() returned before spawning: %v", err)
+		case <-waitDeadline:
+			t.Fatal("first StartServe() did not spawn serve within 2s")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	// Act
+	actualErr := c.StartServe(ctx, port)
+
+	// Assert
+	if actualErr != nil {
+		t.Fatalf("second StartServe() error = %v", actualErr)
+	}
+	if _, err := c.Status(context.Background()); err != nil {
+		t.Fatalf("Status() after second StartServe() error = %v, want ready server", err)
+	}
+	if err := <-firstErr; err != nil {
+		t.Fatalf("first StartServe() error = %v", err)
+	}
+}
+
+func TestStartServe_CancelContextAfterReady_DoesNotStopServe(t *testing.T) {
+	requireSlowShimTest(t)
+	installBwShim(t, bwServeShimScript)
+	port := freeLocalPort(t)
 
 	// Start serve with a startup timeout context, then cancel it after readiness.
 	c := NewClient(port)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	t.Setenv("BW_SHIM_PORT", fmt.Sprintf("%d", port))
 
 	if err := c.StartServe(ctx, port); err != nil {
 		t.Fatalf("StartServe() error = %v", err)
@@ -2376,5 +2375,310 @@ func TestAPIErrorDiagnosticsNeverRetainOrLogResponseSecrets(t *testing.T) {
 				t.Fatalf("stderr = %q, want empty", stderr)
 			}
 		})
+	}
+}
+
+type notifierCall struct {
+	success    bool
+	errMsg     string
+	allowRetry bool
+}
+
+type notifyingPrompter struct {
+	password  string
+	err       error
+	callCount atomic.Int32
+	mu        sync.Mutex
+	calls     []notifierCall
+}
+
+func (p *notifyingPrompter) PromptForPassword(context.Context, string) (string, ResultNotifier, error) {
+	p.callCount.Add(1)
+	if p.err != nil {
+		return "", nil, p.err
+	}
+	return p.password, func(success bool, errMsg string, allowRetry bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.calls = append(p.calls, notifierCall{success, errMsg, allowRetry})
+	}, nil
+}
+
+func (p *notifyingPrompter) notifierCalls() []notifierCall {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.calls)
+}
+
+func TestOnLockStateChange_FiresOnTransitions(t *testing.T) {
+	// Arrange
+	inputStatuses := []string{"unlocked", "unlocked", "locked"}
+	var requestIndex atomic.Int32
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status := inputStatuses[int(requestIndex.Add(1))-1]
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"success":true,"data":{"template":{"status":%q}}}`, status)
+	}))
+	defer mockServer.Close()
+	c := clientWithPrompter(mockServer, &mockPrompter{}, false)
+	var actualStates []bool
+	c.OnLockStateChange(func(locked bool) { actualStates = append(actualStates, locked) })
+
+	// Act
+	for range inputStatuses {
+		if _, err := c.IsLocked(t.Context()); err != nil {
+			t.Fatalf("IsLocked() error = %v", err)
+		}
+	}
+
+	// Assert
+	expectedStates := []bool{false, true}
+	if fmt.Sprint(actualStates) != fmt.Sprint(expectedStates) {
+		t.Errorf("listener states = %v, want %v", actualStates, expectedStates)
+	}
+}
+
+func TestLock_NotifiesListeners(t *testing.T) {
+	// Arrange
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"success":true}`))
+	}))
+	defer mockServer.Close()
+	c := clientWithPrompter(mockServer, &mockPrompter{}, false)
+	var actualStates []bool
+	c.OnLockStateChange(func(locked bool) { actualStates = append(actualStates, locked) })
+
+	// Act
+	err := c.Lock(t.Context())
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Lock() error = %v", err)
+	}
+	expectedStates := []bool{true}
+	if fmt.Sprint(actualStates) != fmt.Sprint(expectedStates) {
+		t.Errorf("listener states = %v, want %v", actualStates, expectedStates)
+	}
+}
+
+func TestUnlock_NotifiesListeners(t *testing.T) {
+	// Arrange
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"success":true,"data":{"raw":"session-key"}}`))
+	}))
+	defer mockServer.Close()
+	c := clientWithPrompter(mockServer, &mockPrompter{}, false)
+	var actualStates []bool
+	c.OnLockStateChange(func(locked bool) { actualStates = append(actualStates, locked) })
+
+	// Act
+	_, err := c.Unlock(t.Context(), "pw")
+
+	// Assert
+	if err != nil {
+		t.Fatalf("Unlock() error = %v", err)
+	}
+	expectedStates := []bool{false}
+	if fmt.Sprint(actualStates) != fmt.Sprint(expectedStates) {
+		t.Errorf("listener states = %v, want %v", actualStates, expectedStates)
+	}
+}
+
+func TestVerifyMasterPassword(t *testing.T) {
+	tests := []struct {
+		name              string
+		inputPassword     string
+		inputPromptErr    error
+		unlockStatus      int
+		unlockBody        string
+		expectedErr       error
+		expectedUnlocks   int32
+		expectedNotifier  []notifierCall
+		expectedSessionID string
+	}{
+		{
+			name:              "correct password",
+			inputPassword:     "pw",
+			unlockStatus:      http.StatusOK,
+			unlockBody:        `{"success":true,"data":{"raw":"session-key"}}`,
+			expectedUnlocks:   1,
+			expectedNotifier:  []notifierCall{{true, "", false}},
+			expectedSessionID: "session-key",
+		},
+		{
+			name:             "wrong password",
+			inputPassword:    "pw",
+			unlockStatus:     http.StatusBadRequest,
+			unlockBody:       `{"message":"Invalid master password"}`,
+			expectedErr:      ErrInvalidPassword,
+			expectedUnlocks:  1,
+			expectedNotifier: []notifierCall{{false, "Incorrect password", false}},
+		},
+		{
+			name:             "backend error",
+			inputPassword:    "pw",
+			unlockStatus:     http.StatusInternalServerError,
+			unlockBody:       `{"message":"boom"}`,
+			expectedUnlocks:  1,
+			expectedNotifier: []notifierCall{{false, "Verification failed", false}},
+		},
+		{
+			name:            "user cancelled",
+			inputPassword:   "pw",
+			inputPromptErr:  ErrUserCancelled,
+			expectedErr:     ErrUserCancelled,
+			expectedUnlocks: 0,
+		},
+		{
+			name:             "empty password",
+			inputPassword:    "",
+			expectedErr:      ErrInvalidPassword,
+			expectedUnlocks:  0,
+			expectedNotifier: []notifierCall{{false, "Incorrect password", false}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Arrange
+			var actualUnlocks atomic.Int32
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/unlock" {
+					t.Errorf("unexpected request to %s", r.URL.Path)
+					return
+				}
+				actualUnlocks.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.unlockStatus)
+				w.Write([]byte(tt.unlockBody))
+			}))
+			defer mockServer.Close()
+			mockPrompter := &notifyingPrompter{password: tt.inputPassword, err: tt.inputPromptErr}
+			c := clientWithPrompter(mockServer, mockPrompter, true)
+
+			// Act
+			actualErr := c.VerifyMasterPassword(t.Context())
+
+			// Assert
+			switch {
+			case tt.expectedErr != nil:
+				if !errors.Is(actualErr, tt.expectedErr) {
+					t.Errorf("VerifyMasterPassword() error = %v, want %v", actualErr, tt.expectedErr)
+				}
+			case tt.unlockStatus >= http.StatusBadRequest:
+				if actualErr == nil || errors.Is(actualErr, ErrInvalidPassword) {
+					t.Errorf("VerifyMasterPassword() error = %v, want backend error", actualErr)
+				}
+			default:
+				if actualErr != nil {
+					t.Errorf("VerifyMasterPassword() error = %v, want nil", actualErr)
+				}
+			}
+			if got := mockPrompter.callCount.Load(); got != 1 {
+				t.Errorf("prompter called %d times, want 1", got)
+			}
+			if got := actualUnlocks.Load(); got != tt.expectedUnlocks {
+				t.Errorf("/unlock called %d times, want %d", got, tt.expectedUnlocks)
+			}
+			if got := mockPrompter.notifierCalls(); fmt.Sprint(got) != fmt.Sprint(tt.expectedNotifier) {
+				t.Errorf("notifier calls = %v, want %v", got, tt.expectedNotifier)
+			}
+			if got := c.session.GetSession(); got != tt.expectedSessionID {
+				t.Errorf("session = %q, want %q", got, tt.expectedSessionID)
+			}
+		})
+	}
+}
+
+func TestIsLocked_UnknownStatusDoesNotNotify(t *testing.T) {
+	// Arrange
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"success":true,"data":{"template":{"status":"unauthenticated"}}}`))
+	}))
+	defer mockServer.Close()
+	c := clientWithPrompter(mockServer, &mockPrompter{}, false)
+	var actualStates []bool
+	c.OnLockStateChange(func(locked bool) { actualStates = append(actualStates, locked) })
+
+	// Act
+	actualLocked, err := c.IsLocked(t.Context())
+
+	// Assert
+	if err != nil {
+		t.Fatalf("IsLocked() error = %v", err)
+	}
+	if actualLocked {
+		t.Errorf("IsLocked() = true, want false")
+	}
+	if len(actualStates) != 0 {
+		t.Errorf("listener states = %v, want none", actualStates)
+	}
+}
+
+func TestIsLocked_StaleResultDoesNotOverrideLock(t *testing.T) {
+	// Arrange
+	statusEntered := make(chan struct{})
+	releaseStatus := make(chan struct{})
+	var statusCalls atomic.Int32
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/status":
+			if statusCalls.Add(1) == 1 {
+				close(statusEntered)
+				<-releaseStatus
+				w.Write([]byte(`{"success":true,"data":{"template":{"status":"unlocked"}}}`))
+				return
+			}
+			w.Write([]byte(`{"success":true,"data":{"template":{"status":"unlocked"}}}`))
+		case "/lock":
+			w.Write([]byte(`{"success":true}`))
+		}
+	}))
+	defer mockServer.Close()
+	c := clientWithPrompter(mockServer, &mockPrompter{}, false)
+	var statesMu sync.Mutex
+	var actualStates []bool
+	c.OnLockStateChange(func(locked bool) {
+		statesMu.Lock()
+		defer statesMu.Unlock()
+		actualStates = append(actualStates, locked)
+	})
+	staleDone := make(chan error, 1)
+	go func() {
+		_, err := c.IsLocked(t.Context())
+		staleDone <- err
+	}()
+	<-statusEntered
+
+	// Act
+	lockErr := c.Lock(t.Context())
+	close(releaseStatus)
+	staleErr := <-staleDone
+
+	// Assert
+	if lockErr != nil {
+		t.Fatalf("Lock() error = %v", lockErr)
+	}
+	if staleErr != nil {
+		t.Fatalf("stale IsLocked() error = %v", staleErr)
+	}
+	statesMu.Lock()
+	afterStale := fmt.Sprint(actualStates)
+	statesMu.Unlock()
+	if expected := fmt.Sprint([]bool{true}); afterStale != expected {
+		t.Errorf("listener states after stale IsLocked = %v, want %v", afterStale, expected)
+	}
+
+	// A fresh IsLocked still observes state.
+	if _, err := c.IsLocked(t.Context()); err != nil {
+		t.Fatalf("IsLocked() error = %v", err)
+	}
+	statesMu.Lock()
+	defer statesMu.Unlock()
+	if expected := fmt.Sprint([]bool{true, false}); fmt.Sprint(actualStates) != expected {
+		t.Errorf("listener states after fresh IsLocked = %v, want %v", actualStates, expected)
 	}
 }

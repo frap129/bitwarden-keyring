@@ -11,7 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,33 +87,11 @@ type passwordPrompter interface {
 	PromptForPassword(ctx context.Context, errMsg string) (password string, notifier ResultNotifier, err error)
 }
 
-// logHTTPBodySnippet returns a truncated and redacted snippet of an HTTP body for debug logging.
-// It truncates to at most 512 bytes total (including truncation marker and prefix) and redacts sensitive fields
-// like password, token, etc. The prefix is prepended to the output for context.
-func logHTTPBodySnippet(prefix, body string) string {
-	const maxLen = 512
-	const truncationMarker = "[truncated...]"
-
-	// Account for prefix and separator in total length
-	prefixLen := len(prefix) + len(": ")
-	maxBodyLen := maxLen - prefixLen
-
-	// Truncate if needed, accounting for the marker
-	if len(body) > maxBodyLen {
-		// Leave room for the truncation marker
-		availableLen := maxBodyLen - len(truncationMarker)
-		if availableLen > 0 {
-			body = body[:availableLen] + truncationMarker
-		} else {
-			body = truncationMarker
-		}
-	}
-
-	// Redact sensitive patterns: password, raw, token, session, authorization, key
-	redactionPattern := regexp.MustCompile(`(?i)"(password|raw|token|session|authorization|key)"\s*:\s*"([^"]*)"`)
-	redacted := redactionPattern.ReplaceAllString(body, `"$1":"[redacted]"`)
-
-	return prefix + ": " + redacted
+// serveStart carries the readiness result of one serve process.
+// err is written before done is closed.
+type serveStart struct {
+	done chan struct{}
+	err  error
 }
 
 // Client provides access to the Bitwarden CLI REST API
@@ -123,16 +101,73 @@ type Client struct {
 	session          *SessionManager
 	mu               sync.RWMutex
 	serveCmd         *exec.Cmd
-	serveDone        chan error // closed/sent when Wait() returns
-	serveExited      chan struct{}
-	serveErr         error // last exit error
-	servePID         int   // process ID
+	serveExited      chan struct{} // closed when Wait() returns
+	serveStart       *serveStart   // readiness of the current serve process
+	serveErr         error         // last exit error
+	servePID         int           // process ID
 	unlockFlightMu   sync.Mutex
 	unlockFlight     *unlockFlight
 	flightWaiterHook func(*unlockFlight)
 	autoUnlock       atomic.Bool
 	debug            atomic.Bool
 	prompter         passwordPrompter // used for password prompting; defaults to session
+	lockState        atomic.Int32     // lockStateUnknown, lockStateLocked or lockStateUnlocked
+	lockGen          atomic.Uint64    // incremented by Lock/Unlock before their request
+	notifyMu         sync.Mutex       // serializes lock-state swaps and listener delivery
+	listenersMu      sync.Mutex
+	lockListeners    []func(locked bool)
+}
+
+const (
+	lockStateUnknown int32 = iota
+	lockStateLocked
+	lockStateUnlocked
+)
+
+// OnLockStateChange registers fn to be called whenever the observed vault
+// lock state changes. Listeners run synchronously, in transition order, on the
+// goroutine that observed the change. They must be fast and must not call
+// back into Client. Concurrent Lock/Unlock calls are reported in completion
+// order; the next IsLocked corrects any divergence from the server.
+func (c *Client) OnLockStateChange(fn func(locked bool)) {
+	c.listenersMu.Lock()
+	defer c.listenersMu.Unlock()
+	c.lockListeners = append(c.lockListeners, fn)
+}
+
+// observeLockState records an authoritative lock state from Lock or Unlock.
+func (c *Client) observeLockState(locked bool) {
+	c.notifyMu.Lock()
+	defer c.notifyMu.Unlock()
+	c.swapLockStateAndNotify(locked)
+}
+
+// observeStatusLockState records a lock state read from /status, unless a
+// Lock or Unlock started after gen was read.
+func (c *Client) observeStatusLockState(locked bool, gen uint64) {
+	c.notifyMu.Lock()
+	defer c.notifyMu.Unlock()
+	if c.lockGen.Load() != gen {
+		return
+	}
+	c.swapLockStateAndNotify(locked)
+}
+
+// swapLockStateAndNotify must be called with notifyMu held.
+func (c *Client) swapLockStateAndNotify(locked bool) {
+	next := lockStateUnlocked
+	if locked {
+		next = lockStateLocked
+	}
+	if c.lockState.Swap(next) == next {
+		return
+	}
+	c.listenersMu.Lock()
+	listeners := slices.Clone(c.lockListeners)
+	c.listenersMu.Unlock()
+	for _, fn := range listeners {
+		fn(locked)
+	}
 }
 
 // NewClient creates a new Bitwarden API client
@@ -167,13 +202,20 @@ func (c *Client) SetDebug(enabled bool) {
 }
 
 // StartServe starts the 'bw serve' process if not already running
+// Concurrent callers get the first caller's readiness result, including its context error.
 func (c *Client) StartServe(ctx context.Context, port int) error {
 	c.mu.Lock()
 
-	// Check if already running
+	// Check if already running; wait for the starting caller's readiness result
 	if c.serveCmd != nil && c.serveCmd.Process != nil {
+		start := c.serveStart
 		c.mu.Unlock()
-		return nil
+		select {
+		case <-start.done:
+			return start.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	// Check if bw is available
@@ -187,6 +229,9 @@ func (c *Client) StartServe(ctx context.Context, port int) error {
 	// that is canceled after readiness. We use ctx only for readiness checks.
 	cmd := exec.Command("bw", "serve", "--hostname", "127.0.0.1", "--port", fmt.Sprintf("%d", port))
 	cmd.Stderr = os.Stderr
+	// Best-effort backstop against orphaned serve processes: Pdeathsig fires
+	// when the spawning OS thread exits, not necessarily the whole process.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 
 	// bw serve crashes on unhandled rejections, e.g. a token refresh failing
 	// while the network is still down after resume. Log them instead.
@@ -206,9 +251,10 @@ func (c *Client) StartServe(ctx context.Context, port int) error {
 
 	c.serveCmd = cmd
 	c.servePID = cmd.Process.Pid
-	c.serveDone = make(chan error, 1)
 	c.serveExited = make(chan struct{})
 	c.serveErr = nil
+	start := &serveStart{done: make(chan struct{})}
+	c.serveStart = start
 	exited := c.serveExited
 
 	// Unlock before waitForReady (which makes HTTP calls)
@@ -223,17 +269,18 @@ func (c *Client) StartServe(ctx context.Context, port int) error {
 		c.servePID = 0
 		c.mu.Unlock()
 		close(exited)
-		c.serveDone <- err
 	}()
 
-	// Wait for server to be ready
-	if err := c.waitForReady(ctx); err != nil {
+	readyErr := c.waitForReady(ctx, exited)
+	if readyErr != nil {
 		// Readiness failed - stop the process to prevent zombies
 		_ = c.Stop()
-		return err
 	}
 
-	return nil
+	start.err = readyErr
+	close(start.done)
+
+	return readyErr
 }
 
 // ServeExited returns a channel that is closed when the bw serve process
@@ -251,7 +298,7 @@ func (c *Client) ServeHealthy() error {
 	defer c.mu.RUnlock()
 
 	// Check if serve was never started
-	if c.serveCmd == nil && c.servePID == 0 && c.serveDone == nil {
+	if c.serveCmd == nil && c.servePID == 0 && c.serveExited == nil {
 		return fmt.Errorf("bw serve not started")
 	}
 
@@ -268,8 +315,9 @@ func (c *Client) ServeHealthy() error {
 	return nil
 }
 
-// waitForReady waits for the bw serve API to be responsive
-func (c *Client) waitForReady(ctx context.Context) error {
+// waitForReady waits for the bw serve API to be responsive. It fails as soon
+// as exited is closed.
+func (c *Client) waitForReady(ctx context.Context, exited <-chan struct{}) error {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -277,6 +325,14 @@ func (c *Client) waitForReady(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-exited:
+			c.mu.RLock()
+			serveErr := c.serveErr
+			c.mu.RUnlock()
+			if serveErr == nil {
+				serveErr = errors.New("exit status unknown")
+			}
+			return fmt.Errorf("bw serve exited before becoming ready: %w", serveErr)
 		case <-ticker.C:
 			_, err := c.Status(ctx)
 			if err == nil {
@@ -287,11 +343,11 @@ func (c *Client) waitForReady(ctx context.Context) error {
 }
 
 // Stop stops the bw serve process gracefully with SIGTERM, then SIGKILL if needed.
-// Always waits for the process to exit (reaps zombie).
+// Always waits for the process to exit (reaps zombie). Safe for concurrent callers.
 func (c *Client) Stop() error {
 	c.mu.Lock()
 	cmd := c.serveCmd
-	done := c.serveDone
+	exited := c.serveExited
 	pid := c.servePID
 	c.mu.Unlock()
 
@@ -299,42 +355,19 @@ func (c *Client) Stop() error {
 		return nil
 	}
 
-	// Send SIGTERM
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		// Process may already be dead
-		if done != nil {
-			select {
-			case <-done:
-				return nil
-			default:
-			}
-		}
-	}
+	// Errors mean the process may already be dead; the waits below decide.
+	_ = cmd.Process.Signal(syscall.SIGTERM)
 
-	// Wait up to 3 seconds for graceful shutdown
 	select {
-	case <-done:
-		// Process exited gracefully
+	case <-exited:
 		return nil
 	case <-time.After(3 * time.Second):
-		// Timeout - send SIGKILL
 	}
 
-	// Send SIGKILL
-	if err := cmd.Process.Kill(); err != nil {
-		// Process may already be dead
-		if done != nil {
-			select {
-			case <-done:
-				return nil
-			default:
-			}
-		}
-	}
+	_ = cmd.Process.Kill()
 
-	// Wait up to 1 second for SIGKILL to take effect
 	select {
-	case <-done:
+	case <-exited:
 		return nil
 	case <-time.After(1 * time.Second):
 		return fmt.Errorf("process %d did not exit after SIGKILL", pid)
@@ -359,11 +392,19 @@ func (c *Client) Status(ctx context.Context) (*StatusResponse, error) {
 
 // IsLocked returns whether the vault is currently locked
 func (c *Client) IsLocked(ctx context.Context) (bool, error) {
+	gen := c.lockGen.Load()
 	status, err := c.Status(ctx)
 	if err != nil {
 		return true, err
 	}
-	return status.Data.Template.Status == "locked", nil
+	switch status.Data.Template.Status {
+	case "locked":
+		c.observeStatusLockState(true, gen)
+		return true, nil
+	case "unlocked":
+		c.observeStatusLockState(false, gen)
+	}
+	return false, nil
 }
 
 // IsLockedSafe returns whether the vault is currently locked, defaulting to true on error.
@@ -380,6 +421,7 @@ func (c *Client) IsLockedSafe(ctx context.Context) bool {
 
 // Unlock unlocks the vault with the provided password
 func (c *Client) Unlock(ctx context.Context, password string) (string, error) {
+	c.lockGen.Add(1)
 	body, err := jsonBody(UnlockRequest{Password: password})
 	if err != nil {
 		return "", err
@@ -418,8 +460,42 @@ func (c *Client) Unlock(ctx context.Context, password string) (string, error) {
 
 	// Store the session key
 	c.session.SetSession(result.Data.Raw)
+	c.observeLockState(false)
 
 	return result.Data.Raw, nil
+}
+
+// VerifyMasterPassword prompts once for the master password and checks it
+// with a single /unlock attempt. It returns nil, ErrInvalidPassword,
+// ErrUserCancelled, or a wrapped backend error. An empty password is rejected
+// as ErrInvalidPassword without calling /unlock. On success it unlocks the
+// vault if locked, rotates and persists the session key, and fires lock-state
+// listeners, exactly like Unlock.
+func (c *Client) VerifyMasterPassword(ctx context.Context) error {
+	password, notifier, err := c.prompter.PromptForPassword(ctx, "")
+	if err != nil {
+		return err
+	}
+	if password == "" {
+		err = ErrInvalidPassword
+	} else {
+		_, err = c.Unlock(ctx, password)
+	}
+	if notifier != nil {
+		msg := ""
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrInvalidPassword):
+			msg = "Incorrect password"
+		default:
+			msg = "Verification failed"
+		}
+		notifier(err == nil, msg, false)
+	}
+	if err != nil && !errors.Is(err, ErrInvalidPassword) {
+		return fmt.Errorf("failed to verify master password: %w", err)
+	}
+	return err
 }
 
 func isInvalidMasterPasswordMessage(message string) bool {
@@ -440,6 +516,7 @@ func isInvalidMasterPasswordResponse(body []byte) bool {
 
 // Lock locks the vault
 func (c *Client) Lock(ctx context.Context) error {
+	c.lockGen.Add(1)
 	resp, err := c.doRequest(ctx, "POST", "/lock", nil)
 	if err != nil {
 		return err
@@ -447,6 +524,7 @@ func (c *Client) Lock(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	c.session.ClearSession()
+	c.observeLockState(true)
 	return nil
 }
 

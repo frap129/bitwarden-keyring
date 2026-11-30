@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +35,7 @@ func isUserCancelled(err error) bool {
 	return false
 }
 
-// runPromptCommand executes a GUI prompt command and returns the trimmed output.
+// runPromptCommand executes a GUI prompt command and returns its output without the trailing line ending.
 // If the command fails with a user cancellation (exit code 1 or 5), it returns ErrUserCancelled.
 func runPromptCommand(cmd *exec.Cmd) (string, error) {
 	output, err := cmd.Output()
@@ -44,8 +45,30 @@ func runPromptCommand(cmd *exec.Cmd) (string, error) {
 		}
 		return "", err
 	}
-	return strings.TrimSpace(string(output)), nil
+	return trimLineEnding(string(output)), nil
 }
+
+// trimLineEnding removes a single trailing "\n" and then a single trailing "\r",
+// preserving any other whitespace that may be part of a password.
+func trimLineEnding(s string) string {
+	s = strings.TrimSuffix(s, "\n")
+	return strings.TrimSuffix(s, "\r")
+}
+
+// promptEnv returns the process environment without BW_SESSION so prompt tools never see the session key.
+func promptEnv() []string {
+	env := os.Environ()
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, "BW_SESSION=") {
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
+}
+
+// maxSessionFileSize caps how much of the session file is read.
+const maxSessionFileSize = 4096
 
 // commandExists checks if a command is available in PATH
 func commandExists(name string) bool {
@@ -93,6 +116,7 @@ type SessionManager struct {
 	noctaliaTimeout        time.Duration
 	noctaliaSession        *noctalia.PasswordSession // Active Noctalia session for retry support
 	noctaliaMu             sync.Mutex
+	fileMu                 sync.Mutex // serializes session-file I/O
 	allowInsecurePrompts   bool
 	systemdAskPasswordPath string
 	pathDiscoveryWarned    bool
@@ -163,9 +187,12 @@ func (sm *SessionManager) GetSession() string {
 
 // SetSession stores the session key
 func (sm *SessionManager) SetSession(key string) {
+	// Lock order: fileMu then mu, so file state follows the same order as memory updates.
+	sm.fileMu.Lock()
+	defer sm.fileMu.Unlock()
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	sm.sessionKey = key
+	sm.mu.Unlock()
 	// Only persist to file if SessionStore is "file"
 	if sm.sessionStore == "file" {
 		sm.saveSessionToFile(key)
@@ -174,9 +201,12 @@ func (sm *SessionManager) SetSession(key string) {
 
 // ClearSession clears the stored session key
 func (sm *SessionManager) ClearSession() {
+	// Lock order: fileMu then mu, so file state follows the same order as memory updates.
+	sm.fileMu.Lock()
+	defer sm.fileMu.Unlock()
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	sm.sessionKey = ""
+	sm.mu.Unlock()
 	// Only delete file if SessionStore is "file"
 	if sm.sessionStore == "file" {
 		sm.deleteSessionFile()
@@ -216,21 +246,43 @@ func (sm *SessionManager) loadSession() {
 	// Try to load from session file
 	sessionFile := sm.getSessionFilePath()
 
-	// Reject symlinks for security
-	fileInfo, err := os.Lstat(sessionFile)
+	// O_NOFOLLOW rejects symlinks; O_NONBLOCK avoids hanging on a FIFO.
+	f, err := os.OpenFile(sessionFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			logging.L.Warn("session file is a symlink, rejecting", "path", sessionFile)
+		}
 		return // File doesn't exist or can't be accessed
 	}
+	defer func() { _ = f.Close() }()
 
-	if fileInfo.Mode()&os.ModeSymlink != 0 {
-		logging.L.Warn("session file is a symlink, rejecting", "path", sessionFile)
+	fi, err := f.Stat()
+	if err != nil {
+		return
+	}
+	if !fi.Mode().IsRegular() {
+		logging.L.Warn("session file is not a regular file, ignoring", "path", sessionFile)
+		return
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() {
+		logging.L.Warn("session file is not owned by current user, ignoring", "path", sessionFile)
+		return
+	}
+	if perm := fi.Mode().Perm(); perm&0077 != 0 {
+		logging.L.Warn("session file has insecure permissions, ignoring", "path", sessionFile, "mode", fmt.Sprintf("%04o", perm))
 		return
 	}
 
-	data, err := os.ReadFile(sessionFile)
-	if err == nil {
-		sm.sessionKey = strings.TrimSpace(string(data))
+	data, err := io.ReadAll(io.LimitReader(f, maxSessionFileSize+1))
+	if err != nil {
+		return
 	}
+	if len(data) > maxSessionFileSize {
+		logging.L.Warn("session file exceeds maximum size, ignoring", "path", sessionFile, "max", maxSessionFileSize)
+		return
+	}
+	sm.sessionKey = strings.TrimSpace(string(data))
 }
 
 // getSessionFilePath returns the path to the session file
@@ -275,48 +327,43 @@ func (sm *SessionManager) saveSessionToFile(key string) {
 		}
 	}
 
-	// Check if session file is already a symlink (best-effort pre-check)
-	if fileInfo, err := os.Lstat(sessionFile); err == nil {
-		if fileInfo.Mode()&os.ModeSymlink != 0 {
-			logging.L.Warn("session file is a symlink, refusing to save", "path", sessionFile)
-			return
-		}
-	}
-
-	// Open file with O_NOFOLLOW to prevent following symlinks (TOCTOU protection)
-	// This will fail with ELOOP if the file is a symlink
-	fd, err := os.OpenFile(sessionFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
+	// Write to a temp file in the same directory, then atomically rename into place.
+	// Rename replaces a symlink at sessionFile rather than following it.
+	tmp, err := os.CreateTemp(dir, ".session-*")
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			logging.L.Warn("session file is a symlink, refusing to save", "path", sessionFile)
-		} else {
-			logging.L.Warn("failed to open session file for writing", "error", err)
-		}
+		logging.L.Warn("failed to create temp session file", "error", err)
 		return
 	}
+	tmpName := tmp.Name()
+	committed := false
 	defer func() {
-		if err := fd.Close(); err != nil {
-			logging.L.Warn("failed to close session file", "error", err)
+		if !committed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
 		}
 	}()
 
-	// Verify the opened file is a regular file (not FIFO, device, directory)
-	fi, err := fd.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		logging.L.Warn("session file is not a regular file, refusing to write")
+	if err := tmp.Chmod(0600); err != nil {
+		logging.L.Warn("failed to set session file permissions", "error", err)
 		return
 	}
-
-	// Ensure permissions are 0600 (in case file already existed with different perms)
-	if err := fd.Chmod(0600); err != nil {
-		logging.L.Warn("failed to set session file permissions", "error", err)
-	}
-
-	// Write session key
-	if _, err := fd.WriteString(key); err != nil {
+	if _, err := tmp.WriteString(key); err != nil {
 		logging.L.Warn("failed to write session file", "error", err)
 		return
 	}
+	if err := tmp.Sync(); err != nil {
+		logging.L.Warn("failed to sync session file", "error", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		logging.L.Warn("failed to close session file", "error", err)
+		return
+	}
+	if err := os.Rename(tmpName, sessionFile); err != nil {
+		logging.L.Warn("failed to replace session file", "error", err)
+		return
+	}
+	committed = true
 }
 
 // deleteSessionFile removes the session file
@@ -557,12 +604,14 @@ func (sm *SessionManager) promptZenity(ctx context.Context, errMsg string) (stri
 	if errMsg != "" {
 		text = errMsg + "\n" + text
 	}
-	return runPromptCommand(exec.CommandContext(ctx, "zenity",
+	cmd := exec.CommandContext(ctx, "zenity",
 		"--password",
 		"--title=Bitwarden Keyring",
 		"--text="+text,
 		"--timeout=120",
-	))
+	)
+	cmd.Env = promptEnv()
+	return runPromptCommand(cmd)
 }
 
 // promptKDialog uses kdialog for a KDE password dialog
@@ -571,11 +620,13 @@ func (sm *SessionManager) promptKDialog(ctx context.Context, errMsg string) (str
 	if errMsg != "" {
 		message = errMsg + "\n" + message
 	}
-	return runPromptCommand(exec.CommandContext(ctx, "kdialog",
+	cmd := exec.CommandContext(ctx, "kdialog",
 		"--password",
 		message,
 		"--title", "Bitwarden Keyring",
-	))
+	)
+	cmd.Env = promptEnv()
+	return runPromptCommand(cmd)
 }
 
 // promptRofi uses rofi in dmenu mode for password input
@@ -589,7 +640,9 @@ func (sm *SessionManager) promptRofi(ctx context.Context, errMsg string) (string
 	if errMsg != "" {
 		args = append(args, "-mesg", errMsg)
 	}
-	return runPromptCommand(exec.CommandContext(ctx, "rofi", args...))
+	cmd := exec.CommandContext(ctx, "rofi", args...)
+	cmd.Env = promptEnv()
+	return runPromptCommand(cmd)
 }
 
 // promptDmenu uses dmenu for password input (no masking, less secure)
@@ -604,6 +657,7 @@ func (sm *SessionManager) promptDmenu(ctx context.Context, errMsg string) (strin
 		"-nb", "#000000", // Black on black to "hide" input
 	)
 	cmd.Stdin = strings.NewReader("") // Empty input
+	cmd.Env = promptEnv()
 	output, err := cmd.Output()
 	if err != nil {
 		if isUserCancelled(err) {
@@ -611,7 +665,7 @@ func (sm *SessionManager) promptDmenu(ctx context.Context, errMsg string) (strin
 		}
 		return "", err
 	}
-	return strings.TrimSpace(string(output)), nil
+	return trimLineEnding(string(output)), nil
 }
 
 // promptSystemd uses systemd-ask-password for password input
@@ -624,9 +678,11 @@ func (sm *SessionManager) promptSystemd(ctx context.Context, errMsg string) (str
 	if errMsg != "" {
 		prompt = errMsg + " - " + prompt
 	}
-	return runPromptCommand(exec.CommandContext(ctx, cmdPath,
+	cmd := exec.CommandContext(ctx, cmdPath,
 		"--timeout=120",
 		"--icon=dialog-password",
 		prompt,
-	))
+	)
+	cmd.Env = promptEnv()
+	return runPromptCommand(cmd)
 }

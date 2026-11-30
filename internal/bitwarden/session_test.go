@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -303,6 +305,7 @@ func TestSessionManager_MemoryStoreDoesNotCreateFile(t *testing.T) {
 }
 
 func TestSessionManager_FileStorePersistsSession(t *testing.T) {
+	t.Setenv("BW_SESSION", "")
 	tmpDir := t.TempDir()
 	sessionFile := tmpDir + "/test-session"
 
@@ -341,6 +344,7 @@ func TestSessionManager_FileStorePersistsSession(t *testing.T) {
 }
 
 func TestSessionManager_FileStoreLoadsSession(t *testing.T) {
+	t.Setenv("BW_SESSION", "")
 	tmpDir := t.TempDir()
 	sessionFile := tmpDir + "/test-session"
 
@@ -364,6 +368,7 @@ func TestSessionManager_FileStoreLoadsSession(t *testing.T) {
 }
 
 func TestSessionManager_FileStoreRejectsSymlink(t *testing.T) {
+	t.Setenv("BW_SESSION", "")
 	tmpDir := t.TempDir()
 	targetFile := tmpDir + "/real-session"
 	symlinkFile := tmpDir + "/symlink-session"
@@ -394,6 +399,7 @@ func TestSessionManager_FileStoreRejectsSymlink(t *testing.T) {
 }
 
 func TestSessionManager_ClearSessionDeletesFileOnlyInFileMode(t *testing.T) {
+	t.Setenv("BW_SESSION", "")
 	tmpDir := t.TempDir()
 	sessionFile := tmpDir + "/test-session"
 
@@ -508,6 +514,7 @@ func TestSessionManager_EmptyStoreDefaultsToMemory(t *testing.T) {
 }
 
 func TestSessionManager_SaveSession_RejectsSymlink(t *testing.T) {
+	t.Setenv("BW_SESSION", "")
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
@@ -1074,6 +1081,247 @@ func pollNoctalia(ctx context.Context, attempt func() (bool, error)) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+		}
+	}
+}
+
+func TestTrimLineEnding(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected string
+	}{
+		{" pw \n", " pw "},
+		{"pw\r\n", "pw"},
+		{"\tpw\t", "\tpw\t"},
+		{"pw\n\n", "pw\n"},
+	}
+	for _, tt := range tests {
+		// Act
+		actual := trimLineEnding(tt.input)
+
+		// Assert
+		if actual != tt.expected {
+			t.Errorf("trimLineEnding(%q) = %q, want %q", tt.input, actual, tt.expected)
+		}
+	}
+}
+
+func TestPromptEnv_ExcludesBWSession(t *testing.T) {
+	// Arrange
+	t.Setenv("BW_SESSION", "x")
+
+	// Act
+	actualEnv := promptEnv()
+
+	// Assert
+	for _, entry := range actualEnv {
+		if strings.HasPrefix(entry, "BW_SESSION=") {
+			t.Fatalf("promptEnv() contains %q", entry)
+		}
+	}
+}
+
+func TestRunPromptCommand_PreservesWhitespace(t *testing.T) {
+	// Arrange
+	inputCmd := exec.Command("printf", "  secret  \n")
+
+	// Act
+	actual, err := runPromptCommand(inputCmd)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("runPromptCommand() error = %v", err)
+	}
+	if expected := "  secret  "; actual != expected {
+		t.Errorf("runPromptCommand() = %q, want %q", actual, expected)
+	}
+}
+
+func TestLoadSession_RejectsGroupReadableFile(t *testing.T) {
+	// Arrange
+	t.Setenv("BW_SESSION", "")
+	inputFile := filepath.Join(t.TempDir(), "session")
+	if err := os.WriteFile(inputFile, []byte("key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(inputFile, 0640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	sm := NewSessionManagerWithConfig(SessionConfig{SessionStore: "file", SessionFile: inputFile})
+
+	// Assert
+	if actual := sm.GetSession(); actual != "" {
+		t.Errorf("GetSession() = %q, want empty for group-readable file", actual)
+	}
+}
+
+func TestLoadSession_RejectsFIFO(t *testing.T) {
+	// Arrange
+	t.Setenv("BW_SESSION", "")
+	inputFile := filepath.Join(t.TempDir(), "session")
+	if err := syscall.Mkfifo(inputFile, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *SessionManager, 1)
+
+	// Act
+	go func() {
+		done <- NewSessionManagerWithConfig(SessionConfig{SessionStore: "file", SessionFile: inputFile})
+	}()
+
+	// Assert
+	select {
+	case sm := <-done:
+		if actual := sm.GetSession(); actual != "" {
+			t.Errorf("GetSession() = %q, want empty for FIFO", actual)
+		}
+	case <-time.After(2 * time.Second):
+		// Unblock the stuck open so the goroutine can exit.
+		if f, err := os.OpenFile(inputFile, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = f.Close()
+		}
+		t.Fatal("newSessionManager blocked on FIFO session file")
+	}
+}
+
+func TestSaveSession_AtomicReplace(t *testing.T) {
+	// Arrange
+	t.Setenv("BW_SESSION", "")
+	dir := t.TempDir()
+	inputFile := filepath.Join(dir, "session")
+	sm := NewSessionManagerWithConfig(SessionConfig{SessionStore: "file", SessionFile: inputFile})
+
+	// Act
+	sm.SetSession("a")
+	firstInfo, err := os.Stat(inputFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm.SetSession("b")
+
+	// Assert
+	actualData, err := os.ReadFile(inputFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(actualData) != "b" {
+		t.Errorf("session file content = %q, want %q", actualData, "b")
+	}
+	info, err := os.Stat(inputFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstInfo.Sys().(*syscall.Stat_t).Ino == info.Sys().(*syscall.Stat_t).Ino {
+		t.Error("session file inode unchanged; expected atomic replace via rename")
+	}
+	if actualMode := info.Mode().Perm(); actualMode != 0600 {
+		t.Errorf("session file mode = %04o, want 0600", actualMode)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(dir, ".session-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("temp files left behind: %v", leftovers)
+	}
+}
+
+func TestSaveSession_ReplacesSymlinkWithRegularFile(t *testing.T) {
+	// Arrange
+	t.Setenv("BW_SESSION", "")
+	dir := t.TempDir()
+	inputTarget := filepath.Join(dir, "target")
+	if err := os.WriteFile(inputTarget, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	inputFile := filepath.Join(dir, "session")
+	if err := os.Symlink(inputTarget, inputFile); err != nil {
+		t.Fatal(err)
+	}
+	sm := NewSessionManagerWithConfig(SessionConfig{SessionStore: "file", SessionFile: inputFile})
+
+	// Act
+	sm.SetSession("new-key")
+
+	// Assert
+	info, err := os.Lstat(inputFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Errorf("session file mode = %v, want regular file", info.Mode())
+	}
+	actualTarget, err := os.ReadFile(inputTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(actualTarget) != "old" {
+		t.Errorf("symlink target = %q, want %q", actualTarget, "old")
+	}
+}
+
+func TestLoadSession_RejectsOversizedFile(t *testing.T) {
+	// Arrange
+	t.Setenv("BW_SESSION", "")
+	inputFile := filepath.Join(t.TempDir(), "session")
+	if err := os.WriteFile(inputFile, []byte(strings.Repeat("k", maxSessionFileSize+1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	sm := NewSessionManagerWithConfig(SessionConfig{SessionStore: "file", SessionFile: inputFile})
+
+	// Assert
+	if actual := sm.GetSession(); actual != "" {
+		t.Errorf("GetSession() length = %d, want empty for oversized file", len(actual))
+	}
+}
+
+func TestLoadSession_AcceptsMaxSizeFile(t *testing.T) {
+	// Arrange
+	t.Setenv("BW_SESSION", "")
+	inputFile := filepath.Join(t.TempDir(), "session")
+	expected := strings.Repeat("k", maxSessionFileSize)
+	if err := os.WriteFile(inputFile, []byte(expected), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	sm := NewSessionManagerWithConfig(SessionConfig{SessionStore: "file", SessionFile: inputFile})
+
+	// Assert
+	if actual := sm.GetSession(); actual != expected {
+		t.Errorf("GetSession() length = %d, want %d", len(actual), len(expected))
+	}
+}
+
+func TestSessionManager_ConcurrentSetAndClearKeepFileInSync(t *testing.T) {
+	// Arrange
+	t.Setenv("BW_SESSION", "")
+	inputFile := filepath.Join(t.TempDir(), "session")
+	sm := NewSessionManagerWithConfig(SessionConfig{SessionStore: "file", SessionFile: inputFile})
+
+	for i := 0; i < 2000; i++ {
+		// Act
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			sm.SetSession("key")
+		}()
+		go func() {
+			defer wg.Done()
+			sm.ClearSession()
+		}()
+		wg.Wait()
+
+		// Assert
+		_, err := os.Stat(inputFile)
+		actualFileExists := err == nil
+		if actualFileExists != sm.HasSession() {
+			t.Fatalf("iteration %d: file exists = %v, HasSession() = %v", i, actualFileExists, sm.HasSession())
 		}
 	}
 }
