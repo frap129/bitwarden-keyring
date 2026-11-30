@@ -2,6 +2,11 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/hex"
+	"errors"
+	"math/big"
 	"testing"
 )
 
@@ -396,7 +401,7 @@ func TestComputeSharedSecret_NilPrivateKey(t *testing.T) {
 	pair := &DHKeyPair{
 		PublicKey:  make([]byte, DHKeyBytes),
 		SharedKey:  make([]byte, DHKeyBytes),
-		PrivateKey: nil,
+		privateKey: nil,
 	}
 
 	validPeer := make([]byte, DHKeyBytes)
@@ -405,5 +410,108 @@ func TestComputeSharedSecret_NilPrivateKey(t *testing.T) {
 	_, err := pair.ComputeSharedSecret(validPeer)
 	if err == nil {
 		t.Error("ComputeSharedSecret should fail with nil private key")
+	}
+}
+
+func TestDeriveAESKey_KnownAnswer(t *testing.T) {
+	// Arrange
+	inputSharedSecret := bytes.Repeat([]byte{0x01}, DHKeyBytes)
+	expectedKey, _ := hex.DecodeString("88f394b4860c8aabae7399178ae10679")
+
+	// Act
+	actualKey, err := DeriveAESKey(inputSharedSecret)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("DeriveAESKey() error = %v", err)
+	}
+	if !bytes.Equal(actualKey, expectedKey) {
+		t.Errorf("DeriveAESKey() = %x, want %x", actualKey, expectedKey)
+	}
+}
+
+func TestComputeSharedSecret_KnownAnswer(t *testing.T) {
+	// Arrange
+	inputPair := &DHKeyPair{privateKey: big.NewInt(2)}
+	inputPeer := []byte{3}
+	expectedSecret := make([]byte, DHKeyBytes)
+	expectedSecret[DHKeyBytes-1] = 9
+
+	// Act
+	actualSecret, err := inputPair.ComputeSharedSecret(inputPeer)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("ComputeSharedSecret() error = %v", err)
+	}
+	if !bytes.Equal(actualSecret, expectedSecret) {
+		t.Errorf("ComputeSharedSecret() = %x, want %x", actualSecret, expectedSecret)
+	}
+}
+
+func TestGenerateDHKeyPair_RejectsPMinus1AndP(t *testing.T) {
+	tests := []struct {
+		name  string
+		value *big.Int
+	}{
+		{"p-1", new(big.Int).Sub(modp1024Prime, big.NewInt(1))},
+		{"p", new(big.Int).Set(modp1024Prime)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Arrange
+			inputPeer := tt.value.FillBytes(make([]byte, DHKeyBytes))
+			inputPair := &DHKeyPair{privateKey: big.NewInt(2)}
+
+			// Act
+			_, actualGenErr := GenerateDHKeyPair(inputPeer)
+			_, actualComputeErr := inputPair.ComputeSharedSecret(inputPeer)
+
+			// Assert
+			if actualGenErr == nil {
+				t.Error("GenerateDHKeyPair() should reject peer key")
+			}
+			if actualComputeErr == nil {
+				t.Error("ComputeSharedSecret() should reject peer key")
+			}
+		})
+	}
+}
+
+func TestDecrypt_PaddingErrorsAreGeneric(t *testing.T) {
+	inputKey := bytes.Repeat([]byte{0x22}, AESKeyBytes)
+	inputIV := bytes.Repeat([]byte{0x33}, AESBlockBytes)
+	tests := []struct {
+		name      string
+		plaintext []byte
+	}{
+		{"last byte zero", append(bytes.Repeat([]byte{0x41}, 15), 0x00)},
+		{"last byte too large", append(bytes.Repeat([]byte{0x41}, 15), 0x11)},
+		{"inconsistent", append(bytes.Repeat([]byte{0x41}, 13), 0x02, 0x02, 0x03)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Arrange
+			block, err := aes.NewCipher(inputKey)
+			if err != nil {
+				t.Fatalf("aes.NewCipher() error = %v", err)
+			}
+			inputCiphertext := make([]byte, len(tt.plaintext))
+			cipher.NewCBCEncrypter(block, inputIV).CryptBlocks(inputCiphertext, tt.plaintext)
+
+			// Act
+			actualPlaintext, actualErr := Decrypt(inputCiphertext, inputKey, inputIV)
+
+			// Assert
+			if actualPlaintext != nil {
+				t.Errorf("Decrypt() plaintext = %x, want nil", actualPlaintext)
+			}
+			if !errors.Is(actualErr, ErrDecrypt) {
+				t.Errorf("Decrypt() error = %v, want ErrDecrypt", actualErr)
+			}
+			if actualErr != nil && actualErr.Error() != "decryption failed" {
+				t.Errorf("Decrypt() error message = %q, want %q", actualErr.Error(), "decryption failed")
+			}
+		})
 	}
 }

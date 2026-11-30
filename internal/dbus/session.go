@@ -68,6 +68,7 @@ func (sm *SessionManager) CreateSession(algorithm string, input []byte) (*Sessio
 
 		// Derive AES key from shared secret
 		aesKey, err = crypto.DeriveAESKey(dhPair.SharedKey)
+		clear(dhPair.SharedKey)
 		if err != nil {
 			return nil, dbus.Variant{}, fmt.Errorf("key derivation failed: %w", err)
 		}

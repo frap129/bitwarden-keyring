@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -36,6 +37,10 @@ var (
 	modp1024Generator = big.NewInt(2)
 )
 
+// ErrDecrypt is returned for any padding failure during decryption. It carries
+// no detail to avoid acting as a padding oracle.
+var ErrDecrypt = errors.New("decryption failed")
+
 const (
 	// DHKeyBytes is the size of DH public keys in bytes (1024 bits)
 	DHKeyBytes = 1024 / 8
@@ -49,7 +54,7 @@ const (
 type DHKeyPair struct {
 	PublicKey  []byte // Our public key to send to peer
 	SharedKey  []byte // Shared secret for key derivation
-	PrivateKey *big.Int
+	privateKey *big.Int
 }
 
 // GenerateDHKeyPair generates a new DH key pair and computes the shared secret.
@@ -107,7 +112,7 @@ func GenerateDHKeyPair(peerPublicKey []byte) (*DHKeyPair, error) {
 	return &DHKeyPair{
 		PublicKey:  pubKeyBytes,
 		SharedKey:  sharedKeyBytes,
-		PrivateKey: ourPrivKey,
+		privateKey: ourPrivKey,
 	}, nil
 }
 
@@ -123,7 +128,7 @@ func GenerateDHKeyPair(peerPublicKey []byte) (*DHKeyPair, error) {
 // 5. Party A calls ComputeSharedSecret with B's public key (A now has shared secret)
 // Both parties now have the same shared secret.
 func (kp *DHKeyPair) ComputeSharedSecret(peerPublicKey []byte) ([]byte, error) {
-	if kp.PrivateKey == nil {
+	if kp.privateKey == nil {
 		return nil, fmt.Errorf("private key not available")
 	}
 	if len(peerPublicKey) == 0 {
@@ -153,7 +158,7 @@ func (kp *DHKeyPair) ComputeSharedSecret(peerPublicKey []byte) ([]byte, error) {
 	}
 
 	// Compute shared secret: peer_pubkey^privkey mod p
-	sharedSecret := new(big.Int).Exp(peerPubKeyInt, kp.PrivateKey, modp1024Prime)
+	sharedSecret := new(big.Int).Exp(peerPubKeyInt, kp.privateKey, modp1024Prime)
 
 	// Convert to fixed-size byte array
 	sharedKeyBytes := make([]byte, DHKeyBytes)
@@ -194,12 +199,14 @@ func Encrypt(plaintext, key []byte) ([]byte, []byte, error) {
 	// Encrypt
 	block, err := aes.NewCipher(key)
 	if err != nil {
+		clear(padded)
 		return nil, nil, fmt.Errorf("failed to create cipher: %w", err)
 	}
 
 	ciphertext := make([]byte, len(padded))
 	mode := cipher.NewCBCEncrypter(block, iv)
 	mode.CryptBlocks(ciphertext, padded)
+	clear(padded)
 
 	return ciphertext, iv, nil
 }
@@ -227,7 +234,12 @@ func Decrypt(ciphertext, key, iv []byte) ([]byte, error) {
 	mode.CryptBlocks(plaintext, ciphertext)
 
 	// Remove PKCS7 padding
-	return pkcs7Unpad(plaintext, AESBlockBytes)
+	unpadded, err := pkcs7Unpad(plaintext, AESBlockBytes)
+	if err != nil {
+		clear(plaintext)
+		return nil, err
+	}
+	return unpadded, nil
 }
 
 // pkcs7Pad applies PKCS7 padding to data
@@ -245,21 +257,21 @@ func pkcs7Pad(data []byte, blockSize int) []byte {
 // pkcs7Unpad removes PKCS7 padding from data
 func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 	if len(data) == 0 {
-		return nil, fmt.Errorf("empty data")
+		return nil, ErrDecrypt
 	}
 	if len(data)%blockSize != 0 {
-		return nil, fmt.Errorf("data not aligned to block size")
+		return nil, ErrDecrypt
 	}
 
 	padding := int(data[len(data)-1])
 	if padding == 0 || padding > blockSize {
-		return nil, fmt.Errorf("invalid padding value: %d", padding)
+		return nil, ErrDecrypt
 	}
 
 	// Verify all padding bytes
 	for i := len(data) - padding; i < len(data); i++ {
 		if data[i] != byte(padding) {
-			return nil, fmt.Errorf("invalid padding")
+			return nil, ErrDecrypt
 		}
 	}
 
