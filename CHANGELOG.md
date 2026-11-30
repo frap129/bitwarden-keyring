@@ -1,3 +1,19 @@
+## 0.8.0 (2026-11-30)
+
+- Bumped the Noctalia plugin to 1.0.1; it now clears a submitted password from shared state when the panel closes or encoding fails.
+- Security: `GetSecret`, `GetSecrets` and item updates check the vault lock state on every call and never serve secrets from cache; reprompt items ask for the master password on each access.
+- Security: Secret Service sessions and prompts are bound to their D-Bus caller and cleaned up on disconnect; decrypt errors are generic and key material is cleared after use.
+- Security: the SSH agent purges cached keys when the vault locks, rejects key constraints it cannot enforce, and only sends RSA signature flags for `ssh-rsa` keys.
+- Hardened `bw serve` lifecycle (no orphaned process on startup failure or SIGTERM), password prompts (exact password, minimal environment) and the session file (atomic write, ownership and permission checks).
+- Hardened the systemd unit (`UMask=0077`, private runtime and config directories, extra sandboxing) and added D-Bus `SystemdService=` activation; the session file now persists under the unit.
+- PKGBUILD: `bitwarden-cli` is a hard dependency, the version is injected correctly, a `check()` runs the test suite, and the MIT `LICENSE` is installed.
+- D-Bus calls return standard error names; `CreateItem` keeps custom attributes and `xdg:schema`; collection properties emit `PropertiesChanged`.
+- Updated godbus to v5.2.4, x/crypto to v0.59.0 and x/sys to v0.50.0; Go 1.26 is now required.
+- Breaking: attribute matching is exact; `server=github.com` no longer matches `notgithub.com` or `www.github.com`, and only text custom fields are matched.
+- Breaking: `ssh-add -d` hides a key until the next vault lock or re-add instead of deleting it from the vault.
+- Breaking: `CreateCollection` with an empty alias returns `NotSupported`, and `SearchItems` returns nothing while the vault is locked and auto-unlock is off.
+- Breaking: the SSH agent refuses an existing socket directory with group or world permissions instead of changing them.
+
 ## 0.7.0 (2026-07-31)
 
 - Bumped the Noctalia plugin to 1.0.0.

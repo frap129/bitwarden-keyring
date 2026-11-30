@@ -1,6 +1,6 @@
 id = "frap129/noctalia-bitwarden-keyring"
 name = "Bitwarden Keyring"
-version = "1.0.0"
+version = "1.0.1"
 plugin_api = 16
 author = "frap129"
 license = "MIT"

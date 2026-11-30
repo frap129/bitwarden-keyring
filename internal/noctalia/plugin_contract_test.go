@@ -42,7 +42,7 @@ func TestV5PluginCatalogContract(t *testing.T) {
 		t.Fatalf("parse catalog.toml: %v", err)
 	}
 	want := map[string]any{
-		"id": "frap129/noctalia-bitwarden-keyring", "name": "Bitwarden Keyring", "version": "1.0.0",
+		"id": "frap129/noctalia-bitwarden-keyring", "name": "Bitwarden Keyring", "version": "1.0.1",
 		"author": "frap129", "license": "MIT", "icon": "brand-bitwarden",
 		"description": "Secure prompts for the Bitwarden-backed Secret Service and SSH agent.",
 		"deprecated":  false, "plugin_api": 16, "tags": []string{"bitwarden", "password", "security"},
@@ -1968,7 +1968,7 @@ func TestParseManifestValueIntegers(t *testing.T) {
 func assertPluginManifest(t *testing.T, got pluginManifest) {
 	t.Helper()
 	wantRoot := map[string]any{
-		"id": "frap129/noctalia-bitwarden-keyring", "name": "Bitwarden Keyring", "version": "1.0.0", "plugin_api": 16,
+		"id": "frap129/noctalia-bitwarden-keyring", "name": "Bitwarden Keyring", "version": "1.0.1", "plugin_api": 16,
 		"author": "frap129", "license": "MIT", "icon": "brand-bitwarden",
 		"description": "Secure prompts for the Bitwarden-backed Secret Service and SSH agent.",
 		"tags":        []string{"bitwarden", "password", "security"}, "dependencies": []string{"bitwarden-keyring"},
