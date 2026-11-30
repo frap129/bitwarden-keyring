@@ -31,7 +31,9 @@ func run(args []string) error {
 	defer stop()
 
 	if err := app.Start(ctx); err != nil {
-		stop()
+		// Keep signals captured until cleanup finishes: releasing the D-Bus
+		// name makes systemd send SIGTERM, which must not mask this error.
+		logging.L.Error("startup failed, cleaning up", "error", err)
 		if stopErr := app.Stop(); stopErr != nil {
 			logging.L.Warn("warning during shutdown", "error", stopErr)
 		}

@@ -312,6 +312,68 @@ func TestRun_StartFailureStopsBackend(t *testing.T) {
 	}
 }
 
+// mockBwIgnoresTermScript is mockBwReadyScript, but bw serve records SIGTERM in
+// $BW_TERM_FILE and keeps running, which holds startup-failure cleanup open.
+var mockBwIgnoresTermScript = strings.Replace(mockBwReadyScript,
+	"import http.server, json, os, socketserver\n",
+	"import http.server, json, os, signal, socketserver\n"+
+		"signal.signal(signal.SIGTERM, lambda *_: open(os.environ[\"BW_TERM_FILE\"], \"w\").close())\n", 1)
+
+// TestRunHelperProcess runs run() in a child process for signal tests.
+func TestRunHelperProcess(t *testing.T) {
+	if os.Getenv("BWK_RUN_HELPER") != "1" {
+		t.Skip("helper process")
+	}
+	if err := run(strings.Split(os.Getenv("BWK_RUN_ARGS"), "\n")); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func TestRun_SignalDuringStartupFailureCleanupExitsWithError(t *testing.T) {
+	// Given a run whose secret service fails to start and whose cleanup is still stopping bw serve
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	if !strings.Contains(mockBwIgnoresTermScript, "BW_TERM_FILE") {
+		t.Fatal("mock script patch did not apply")
+	}
+	installMockBw(t, mockBwIgnoresTermScript)
+	termFile := filepath.Join(t.TempDir(), "term")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunHelperProcess$")
+	cmd.Env = append(os.Environ(), "BWK_RUN_HELPER=1", "BW_TERM_FILE="+termFile,
+		"BWK_RUN_ARGS=--components=secrets\n--bw-start-timeout=5s")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(termFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("cleanup did not stop bw serve within 10s")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// When the process receives SIGTERM during that cleanup (as systemd sends once the bus name is released)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+
+	// Then the process finishes cleanup and exits with status 1 instead of dying from the signal
+	err := cmd.Wait()
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
+		t.Fatalf("helper exit = %v, want exit status 1", err)
+	}
+	if status := exitErr.Sys().(syscall.WaitStatus); status.Signaled() || status.ExitStatus() != 1 {
+		t.Fatalf("helper wait status = %v, want exit status 1", exitErr)
+	}
+}
+
 func TestRun_SignalDuringStartupStopsBackend(t *testing.T) {
 	// Given run waiting for a bw serve mock that never becomes ready
 	pidFile := installMockBw(t, mockBwNeverReadyScript)

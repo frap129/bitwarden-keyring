@@ -5,6 +5,7 @@
 - Security: Secret Service sessions and prompts are bound to their D-Bus caller and cleaned up on disconnect; decrypt errors are generic and key material is cleared after use.
 - Security: the SSH agent purges cached keys when the vault locks, rejects key constraints it cannot enforce, and only sends RSA signature flags for `ssh-rsa` keys.
 - Hardened `bw serve` lifecycle (no orphaned process on startup failure or SIGTERM), password prompts (exact password, minimal environment) and the session file (atomic write, ownership and permission checks).
+- Startup failures are logged and exit with status 1 under systemd instead of being masked by the SIGTERM sent when the D-Bus name is released.
 - Hardened the systemd unit (`UMask=0077`, private runtime and config directories, extra sandboxing) and added D-Bus `SystemdService=` activation; the session file now persists under the unit.
 - PKGBUILD: `bitwarden-cli` is a hard dependency, the version is injected correctly, a `check()` runs the test suite, and the MIT `LICENSE` is installed.
 - D-Bus calls return standard error names; `CreateItem` keeps custom attributes and `xdg:schema`; collection properties emit `PropertiesChanged`.
