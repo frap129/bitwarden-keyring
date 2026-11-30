@@ -12,12 +12,14 @@ RestartSec=5
 RuntimeDirectory=bitwarden-keyring
 RuntimeDirectoryMode=0700
 UMask=0077
+ConfigurationDirectory=bitwarden-keyring
+ConfigurationDirectoryMode=0700
 
 # Security hardening
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=-"%h/.config/Bitwarden CLI" -%h/.config/bitwarden-keyring
+ReadWritePaths=-"%h/.config/Bitwarden CLI"
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
