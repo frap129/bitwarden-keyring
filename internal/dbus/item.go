@@ -3,6 +3,8 @@ package dbus
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/godbus/dbus/v5"
@@ -19,7 +21,8 @@ type Item struct {
 	sessionManager *SessionManager
 	collection     *Collection
 	itemManager    *ItemManager
-	mu             sync.RWMutex
+	mu             sync.RWMutex // guards bwItem; never held across backend calls
+	writeMu        sync.Mutex   // serializes update's fetch/mutate/write cycle
 }
 
 // itemEntry represents an item in the process of being exported or already exported
@@ -27,6 +30,7 @@ type itemEntry struct {
 	item  *Item
 	ready chan struct{}
 	err   error
+	gen   uint64 // ItemManager generation at insertion
 }
 
 // ItemManager manages item objects
@@ -35,6 +39,7 @@ type ItemManager struct {
 	bwClient       *bitwarden.Client
 	sessionManager *SessionManager
 	items          map[dbus.ObjectPath]*itemEntry
+	gen            uint64 // incremented for each inserted entry; guarded by mu
 	mu             sync.RWMutex
 	exportFunc     func(*Item) error // for testing; defaults to exportItem
 }
@@ -69,7 +74,7 @@ func (im *ItemManager) GetOrCreateItem(bwItem *bitwarden.Item, collection *Colle
 
 		// Update the backing item under item's lock (not manager's lock)
 		entry.item.mu.Lock()
-		entry.item.bwItem = bwItem
+		entry.item.bwItem = redactedCopy(bwItem)
 		entry.item.mu.Unlock()
 		return entry.item, nil
 	}
@@ -90,12 +95,14 @@ func (im *ItemManager) GetOrCreateItem(bwItem *bitwarden.Item, collection *Colle
 		}
 		// Update the backing item
 		existing.item.mu.Lock()
-		existing.item.bwItem = bwItem
+		existing.item.bwItem = redactedCopy(bwItem)
 		existing.item.mu.Unlock()
 		return existing.item, nil
 	}
 
 	// We won the race, insert placeholder
+	im.gen++
+	entry.gen = im.gen
 	im.items[path] = entry
 	im.mu.Unlock()
 
@@ -103,7 +110,7 @@ func (im *ItemManager) GetOrCreateItem(bwItem *bitwarden.Item, collection *Colle
 	item := &Item{
 		conn:           im.conn,
 		path:           path,
-		bwItem:         bwItem,
+		bwItem:         redactedCopy(bwItem),
 		bwClient:       im.bwClient,
 		sessionManager: im.sessionManager,
 		collection:     collection,
@@ -136,6 +143,42 @@ func (im *ItemManager) GetOrCreateItem(bwItem *bitwarden.Item, collection *Colle
 	return item, nil
 }
 
+// redactedCopy returns a deep copy of item without passwords, TOTP seeds,
+// SSH keys or hidden fields, suitable for caching.
+func redactedCopy(item *bitwarden.Item) *bitwarden.Item {
+	c := *item
+	c.OrganizationID = clonePtr(item.OrganizationID)
+	c.FolderID = clonePtr(item.FolderID)
+	c.DeletedDate = clonePtr(item.DeletedDate)
+	if item.Login != nil {
+		login := bitwarden.Login{Username: clonePtr(item.Login.Username)}
+		for _, u := range item.Login.URIs {
+			login.URIs = append(login.URIs, bitwarden.URI{URI: u.URI, Match: clonePtr(u.Match)})
+		}
+		c.Login = &login
+	}
+	c.Notes = nil
+	c.SecureNote = nil
+	c.Card = nil
+	c.Identity = nil
+	c.SSHKey = nil
+	c.Fields = nil
+	for _, f := range item.Fields {
+		if f.Type != 1 {
+			c.Fields = append(c.Fields, f)
+		}
+	}
+	return &c
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 // GetItem retrieves an item by path
 func (im *ItemManager) GetItem(path dbus.ObjectPath) (*Item, bool) {
 	im.mu.RLock()
@@ -159,20 +202,26 @@ func (im *ItemManager) GetItem(path dbus.ObjectPath) (*Item, bool) {
 
 // RemoveItem removes an item and unexports all its D-Bus interfaces
 func (im *ItemManager) RemoveItem(path dbus.ObjectPath) {
-	// First, get the entry outside the lock
 	im.mu.RLock()
 	entry, ok := im.items[path]
 	im.mu.RUnlock()
 
-	if !ok {
-		return
+	if ok {
+		im.removeEntry(path, entry)
 	}
+}
 
+// removeEntry removes entry if it is still the one exported at path and
+// reports whether it did.
+func (im *ItemManager) removeEntry(path dbus.ObjectPath, entry *itemEntry) bool {
 	// Wait for export to complete (or fail)
 	<-entry.ready
 
-	// Now delete and unexport
 	im.mu.Lock()
+	if im.items[path] != entry {
+		im.mu.Unlock()
+		return false
+	}
 	delete(im.items, path)
 	im.mu.Unlock()
 
@@ -180,6 +229,37 @@ func (im *ItemManager) RemoveItem(path dbus.ObjectPath) {
 	if entry.err == nil && im.conn != nil {
 		unexportDBusObject(im.conn, path, ItemInterface, true)
 	}
+	return true
+}
+
+// Generation returns the current export generation. Read it before listing
+// items and pass it to Reconcile.
+func (im *ItemManager) Generation() uint64 {
+	im.mu.RLock()
+	defer im.mu.RUnlock()
+	return im.gen
+}
+
+// Reconcile removes every item exported at or before generation before whose
+// path is not in present, and returns the removed paths. present must come
+// from a full, successful list started after before was read.
+func (im *ItemManager) Reconcile(present map[dbus.ObjectPath]bool, before uint64) []dbus.ObjectPath {
+	im.mu.RLock()
+	stale := make(map[dbus.ObjectPath]*itemEntry)
+	for path, entry := range im.items {
+		if entry.gen <= before && !present[path] {
+			stale[path] = entry
+		}
+	}
+	im.mu.RUnlock()
+
+	var removed []dbus.ObjectPath
+	for _, path := range slices.Sorted(maps.Keys(stale)) {
+		if im.removeEntry(path, stale[path]) {
+			removed = append(removed, path)
+		}
+	}
+	return removed
 }
 
 // exportItem exports an item to D-Bus
@@ -226,44 +306,84 @@ func (i *Item) Delete() (dbus.ObjectPath, *dbus.Error) {
 	return NoPrompt, nil
 }
 
-// GetSecret returns the item's secret (D-Bus method)
+// GetSecret returns the item's secret (D-Bus method). The secret is always
+// fetched fresh from the vault; the cached item never holds it.
 func (i *Item) GetSecret(sessionPath dbus.ObjectPath, sender dbus.Sender) (Secret, *dbus.Error) {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-
-	if i.bwItem.Login == nil || i.bwItem.Login.Password == nil {
-		return Secret{}, toDBusError(fmt.Errorf("item has no password"))
-	}
-
-	// Get session for encryption
 	session, dbusErr := i.sessionManager.GetSessionOrError(sessionPath, sender)
 	if dbusErr != nil {
 		return Secret{}, dbusErr
 	}
 
-	plaintext := []byte(*i.bwItem.Login.Password)
+	ctx := context.Background()
+	locked, err := i.bwClient.IsLocked(ctx)
+	if err != nil || locked {
+		return Secret{}, newDBusError(ErrIsLocked, "Vault is locked")
+	}
 
-	// Encrypt if needed
-	value, params, err := session.EncryptSecret(plaintext)
+	fresh, err := i.bwClient.GetItem(ctx, i.ID())
 	if err != nil {
 		return Secret{}, toDBusError(err)
 	}
 
-	secret := Secret{
+	if fresh.Login == nil || fresh.Login.Password == nil {
+		return Secret{}, toDBusError(fmt.Errorf("item has no password"))
+	}
+
+	if fresh.Reprompt == 1 {
+		if err := i.bwClient.VerifyMasterPassword(ctx); err != nil {
+			return Secret{}, newDBusError(ErrIsLocked, "Master password re-prompt failed")
+		}
+	}
+
+	value, params, err := session.EncryptSecret([]byte(*fresh.Login.Password))
+	if err != nil {
+		return Secret{}, toDBusError(err)
+	}
+
+	return Secret{
 		Session:     sessionPath,
 		Parameters:  params,
 		Value:       value,
 		ContentType: "text/plain",
-	}
+	}, nil
+}
 
-	return secret, nil
+// update applies mutate to a freshly fetched copy of the item and writes it
+// back. The cache and signals change only if the backend update succeeds.
+func (i *Item) update(ctx context.Context, mutate func(*bitwarden.Item) error, changed map[string]dbus.Variant) *dbus.Error {
+	i.writeMu.Lock()
+	defer i.writeMu.Unlock()
+
+	id := i.ID()
+	fresh, err := i.bwClient.GetItem(ctx, id)
+	if err != nil {
+		return toDBusError(err)
+	}
+	if err := mutate(fresh); err != nil {
+		return toDBusError(err)
+	}
+	updated, err := i.bwClient.UpdateItem(ctx, id, fresh.ToUpdateRequest())
+	if err != nil {
+		return toDBusError(err)
+	}
+	cached := redactedCopy(updated)
+	i.mu.Lock()
+	i.bwItem = cached
+	collPath := i.collection.path
+	i.mu.Unlock()
+
+	EmitItemChanged(i.conn, collPath, i.path)
+	if changed != nil {
+		if _, ok := changed["Attributes"]; ok {
+			changed["Attributes"] = dbus.MakeVariant(mapping.ItemToAttributes(cached))
+		}
+		EmitPropertiesChanged(i.conn, i.path, ItemInterface, changed)
+	}
+	return nil
 }
 
 // SetSecret sets the item's secret (D-Bus method)
 func (i *Item) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
-	ctx := context.Background()
-
-	// Decrypt the secret if using encrypted session
 	session, dbusErr := i.sessionManager.GetSessionOrError(secret.Session, sender)
 	if dbusErr != nil {
 		return dbusErr
@@ -273,32 +393,15 @@ func (i *Item) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 	if err != nil {
 		return toDBusError(fmt.Errorf("failed to decrypt secret: %w", err))
 	}
-
-	i.mu.Lock()
-	defer i.mu.Unlock()
-
-	// Guard against nil Login struct
-	if i.bwItem.Login == nil {
-		return toDBusError(fmt.Errorf("item has no login credentials"))
-	}
-
 	password := string(decryptedValue)
-	i.bwItem.Login.Password = &password
 
-	// Use ToUpdateRequest to preserve all fields
-	req := i.bwItem.ToUpdateRequest()
-
-	updated, err := i.bwClient.UpdateItem(ctx, i.bwItem.ID, req)
-	if err != nil {
-		return toDBusError(err)
-	}
-
-	i.bwItem = updated
-
-	// Emit ItemChanged signal using actual collection path
-	EmitItemChanged(i.conn, i.collection.path, i.path)
-
-	return nil
+	return i.update(context.Background(), func(item *bitwarden.Item) error {
+		if item.Login == nil {
+			item.Login = &bitwarden.Login{}
+		}
+		item.Login.Password = &password
+		return nil
+	}, nil)
 }
 
 // Get implements org.freedesktop.DBus.Properties.Get
@@ -344,54 +447,26 @@ func (i *Item) Set(iface, property string, value dbus.Variant) *dbus.Error {
 
 	ctx := context.Background()
 
-	i.mu.Lock()
-	defer i.mu.Unlock()
-
 	switch property {
 	case "Label":
 		label, ok := value.Value().(string)
 		if !ok {
 			return newDBusError(ErrInvalidArgs, "invalid label type")
 		}
-		i.bwItem.Name = label
-
-		// Use ToUpdateRequest to preserve all fields
-		req := i.bwItem.ToUpdateRequest()
-
-		updated, err := i.bwClient.UpdateItem(ctx, i.bwItem.ID, req)
-		if err != nil {
-			return toDBusError(err)
-		}
-		i.bwItem = updated
-
-		// Emit ItemChanged signal using actual collection path
-		EmitItemChanged(i.conn, i.collection.path, i.path)
-
-		return nil
+		return i.update(ctx, func(item *bitwarden.Item) error {
+			item.Name = label
+			return nil
+		}, map[string]dbus.Variant{"Label": dbus.MakeVariant(label)})
 
 	case "Attributes":
 		attrs, ok := value.Value().(map[string]string)
 		if !ok {
 			return newDBusError(ErrInvalidArgs, "invalid attributes type: expected map[string]string")
 		}
-
-		// Update item from attributes
-		mapping.UpdateItemFromAttributes(i.bwItem, attrs)
-
-		// Use ToUpdateRequest to preserve all fields
-		req := i.bwItem.ToUpdateRequest()
-
-		// Save to Bitwarden
-		updated, err := i.bwClient.UpdateItem(ctx, i.bwItem.ID, req)
-		if err != nil {
-			return toDBusError(fmt.Errorf("failed to update item: %w", err))
-		}
-		i.bwItem = updated
-
-		// Emit ItemChanged signal using actual collection path
-		EmitItemChanged(i.conn, i.collection.path, i.path)
-
-		return nil
+		return i.update(ctx, func(item *bitwarden.Item) error {
+			mapping.ReplaceItemAttributes(item, attrs)
+			return nil
+		}, map[string]dbus.Variant{"Attributes": {}})
 
 	case "Locked", "Created", "Modified":
 		return newDBusError(ErrPropertyReadOnly, "property is read-only: "+property)

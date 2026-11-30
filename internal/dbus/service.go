@@ -71,8 +71,19 @@ func NewService(conn *dbus.Conn, bwClient *bitwarden.Client) (*Service, error) {
 	if _, err := collectionManager.EnsureDefaultCollection(); err != nil {
 		return nil, err
 	}
+	svc.registerLockListener()
 
 	return svc, nil
+}
+
+// registerLockListener emits PropertiesChanged(Locked) on the default
+// collection whenever the client observes a lock state change. The listener
+// must not call back into the client.
+func (s *Service) registerLockListener() {
+	s.bwClient.OnLockStateChange(func(locked bool) {
+		EmitPropertiesChanged(s.conn, DefaultCollectionPath, CollectionInterface,
+			map[string]dbus.Variant{"Locked": dbus.MakeVariant(locked)})
+	})
 }
 
 // Export exports the service to D-Bus
@@ -205,27 +216,18 @@ func (s *Service) CreateCollection(properties map[string]dbus.Variant, alias str
 
 // SearchItems searches for items matching attributes (D-Bus method)
 func (s *Service) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, []dbus.ObjectPath, *dbus.Error) {
-	ctx := context.Background()
-
-	// Check if vault is locked
-	locked, err := s.bwClient.IsLocked(ctx)
+	items, err := s.searchItemsInternal(context.Background(), attributes)
+	if errors.Is(err, bitwarden.ErrVaultLocked) {
+		return []dbus.ObjectPath{}, []dbus.ObjectPath{}, nil
+	}
 	if err != nil {
 		return nil, nil, toDBusError(err)
 	}
-
-	if locked {
-		// When locked, return the collection as "locked" so clients can unlock it
-		// We can't enumerate individual items, but clients can call Unlock on the collection
-		return nil, []dbus.ObjectPath{DefaultCollectionPath}, nil
+	if items == nil {
+		items = []dbus.ObjectPath{}
 	}
 
-	// Return items in unlocked, empty locked
-	items, err := s.searchItemsInternal(ctx, attributes)
-	if err != nil {
-		return nil, nil, toDBusError(err)
-	}
-
-	return items, nil, nil
+	return items, []dbus.ObjectPath{}, nil
 }
 
 // searchItemsInternal performs the actual search

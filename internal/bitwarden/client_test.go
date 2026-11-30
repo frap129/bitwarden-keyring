@@ -2682,3 +2682,25 @@ func TestIsLocked_StaleResultDoesNotOverrideLock(t *testing.T) {
 		t.Errorf("listener states after fresh IsLocked = %v, want %v", actualStates, expected)
 	}
 }
+
+func TestListItems_SuccessFalseReturnsError(t *testing.T) {
+	// Arrange
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/status" {
+			w.Write([]byte(`{"success":true,"data":{"template":{"status":"unlocked"}}}`))
+			return
+		}
+		w.Write([]byte(`{"success":false,"message":"Something went wrong."}`))
+	}))
+	defer ts.Close()
+	c := clientWithPrompter(ts, &mockPrompter{}, false)
+
+	// Act
+	actualItems, actualErr := c.ListItems(t.Context())
+
+	// Assert
+	if actualErr == nil {
+		t.Fatalf("ListItems = (%v, nil), want error", actualItems)
+	}
+}

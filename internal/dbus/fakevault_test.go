@@ -31,6 +31,8 @@ type fakeVault struct {
 	updateCalls    int
 	unlockCalls    int
 	listCalls      int
+	listURLs       []string // `url` query param of each list call
+	listHook       func()   // if set, runs after each list snapshot is taken and before it is served, without fv.mu held
 }
 
 func newFakeVault(t *testing.T, items ...bitwarden.Item) (*fakeVault, *bitwarden.Client) {
@@ -99,17 +101,22 @@ func (fv *fakeVault) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	writeFakeData(w, map[string]any{"template": map[string]any{"status": status}})
 }
 
-func (fv *fakeVault) handleList(w http.ResponseWriter, _ *http.Request) {
+func (fv *fakeVault) handleList(w http.ResponseWriter, r *http.Request) {
 	fv.mu.Lock()
-	defer fv.mu.Unlock()
 	fv.listCalls++
-	if fv.locked {
-		writeFakeLocked(w)
-		return
-	}
+	fv.listURLs = append(fv.listURLs, r.URL.Query().Get("url"))
+	locked, hook := fv.locked, fv.listHook
 	items := make([]bitwarden.Item, 0, len(fv.items))
 	for _, item := range fv.items {
 		items = append(items, item)
+	}
+	fv.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if locked {
+		writeFakeLocked(w)
+		return
 	}
 	slices.SortFunc(items, func(a, b bitwarden.Item) int { return cmp.Compare(a.ID, b.ID) })
 	writeFakeData(w, map[string]any{"data": items})
@@ -252,12 +259,14 @@ func newTestService(t *testing.T, bw *bitwarden.Client) *Service {
 	if _, err := collectionManager.EnsureDefaultCollection(); err != nil {
 		t.Fatalf("EnsureDefaultCollection: %v", err)
 	}
+	s.registerLockListener()
 	return s
 }
 
 type emittedSignal struct {
 	Path dbus.ObjectPath
 	Name string
+	Args []any
 }
 
 type emitRecorder struct {
@@ -269,9 +278,9 @@ type emitRecorder struct {
 func recordEmits(t *testing.T) *emitRecorder {
 	t.Helper()
 	rec := &emitRecorder{}
-	observer := func(path dbus.ObjectPath, signalName string, _ ...any) {
+	observer := func(path dbus.ObjectPath, signalName string, args ...any) {
 		rec.mu.Lock()
-		rec.signals = append(rec.signals, emittedSignal{Path: path, Name: signalName})
+		rec.signals = append(rec.signals, emittedSignal{Path: path, Name: signalName, Args: args})
 		rec.mu.Unlock()
 	}
 	emitObserver.Store(&observer)
@@ -280,12 +289,18 @@ func recordEmits(t *testing.T) *emitRecorder {
 }
 
 func (r *emitRecorder) Has(path dbus.ObjectPath, name string) bool {
+	return len(r.Find(path, name)) > 0
+}
+
+// Find returns the args of every recorded signal matching path and name.
+func (r *emitRecorder) Find(path dbus.ObjectPath, name string) [][]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var found [][]any
 	for _, s := range r.signals {
 		if s.Path == path && s.Name == name {
-			return true
+			found = append(found, s.Args)
 		}
 	}
-	return false
+	return found
 }

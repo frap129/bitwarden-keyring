@@ -49,8 +49,9 @@ func TestCollection_lastSyncUnix_ValidTimestamp(t *testing.T) {
 	client := testBWClient(t, ts)
 
 	coll := &Collection{
-		bwClient: client,
-		label:    "Test",
+		bwClient:    client,
+		itemManager: NewItemManager(nil, client, nil),
+		label:       "Test",
 	}
 
 	got := coll.lastSyncUnix(context.Background())
@@ -82,8 +83,9 @@ func TestCollection_lastSyncUnix_UsingRFC3339(t *testing.T) {
 
 	client := testBWClient(t, ts)
 	coll := &Collection{
-		bwClient: client,
-		label:    "Test",
+		bwClient:    client,
+		itemManager: NewItemManager(nil, client, nil),
+		label:       "Test",
 	}
 
 	got := coll.lastSyncUnix(context.Background())
@@ -112,8 +114,9 @@ func TestCollection_lastSyncUnix_EmptyLastSync(t *testing.T) {
 
 	client := testBWClient(t, ts)
 	coll := &Collection{
-		bwClient: client,
-		label:    "Test",
+		bwClient:    client,
+		itemManager: NewItemManager(nil, client, nil),
+		label:       "Test",
 	}
 
 	got := coll.lastSyncUnix(context.Background())
@@ -141,8 +144,9 @@ func TestCollection_lastSyncUnix_MissingLastSync(t *testing.T) {
 
 	client := testBWClient(t, ts)
 	coll := &Collection{
-		bwClient: client,
-		label:    "Test",
+		bwClient:    client,
+		itemManager: NewItemManager(nil, client, nil),
+		label:       "Test",
 	}
 
 	got := coll.lastSyncUnix(context.Background())
@@ -170,8 +174,9 @@ func TestCollection_lastSyncUnix_MalformedDate(t *testing.T) {
 
 	client := testBWClient(t, ts)
 	coll := &Collection{
-		bwClient: client,
-		label:    "Test",
+		bwClient:    client,
+		itemManager: NewItemManager(nil, client, nil),
+		label:       "Test",
 	}
 
 	got := coll.lastSyncUnix(context.Background())
@@ -193,8 +198,9 @@ func TestCollection_lastSyncUnix_StatusError(t *testing.T) {
 
 	client := testBWClient(t, ts)
 	coll := &Collection{
-		bwClient: client,
-		label:    "Test",
+		bwClient:    client,
+		itemManager: NewItemManager(nil, client, nil),
+		label:       "Test",
 	}
 
 	got := coll.lastSyncUnix(context.Background())
@@ -240,9 +246,10 @@ func TestCollection_Get_CreatedModified(t *testing.T) {
 
 	// Create a minimal collection
 	coll := &Collection{
-		bwClient: client,
-		label:    "Test",
-		path:     "/org/freedesktop/secrets/collection/test",
+		bwClient:    client,
+		itemManager: NewItemManager(nil, client, nil),
+		label:       "Test",
+		path:        "/org/freedesktop/secrets/collection/test",
 	}
 
 	tests := []struct {
@@ -306,9 +313,10 @@ func TestCollection_GetAll_Timestamps(t *testing.T) {
 	client := testBWClient(t, ts)
 
 	coll := &Collection{
-		bwClient: client,
-		label:    "Test",
-		path:     "/org/freedesktop/secrets/collection/test",
+		bwClient:    client,
+		itemManager: NewItemManager(nil, client, nil),
+		label:       "Test",
+		path:        "/org/freedesktop/secrets/collection/test",
 	}
 
 	props, dbusErr := coll.GetAll(CollectionInterface)
@@ -373,9 +381,10 @@ func TestCollection_GetAll_ZeroOnError(t *testing.T) {
 	client := testBWClient(t, ts)
 
 	coll := &Collection{
-		bwClient: client,
-		label:    "Test",
-		path:     "/org/freedesktop/secrets/collection/test",
+		bwClient:    client,
+		itemManager: NewItemManager(nil, client, nil),
+		label:       "Test",
+		path:        "/org/freedesktop/secrets/collection/test",
 	}
 
 	props, dbusErr := coll.GetAll(CollectionInterface)

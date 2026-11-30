@@ -172,3 +172,82 @@ func TestPrompt_Dismiss_EmitsCompletedWithoutConnection(t *testing.T) {
 		t.Error("Completed not recorded")
 	}
 }
+
+func setVaultLocked(fv *fakeVault, locked bool) {
+	fv.mu.Lock()
+	fv.locked = locked
+	fv.mu.Unlock()
+}
+
+func TestService_SearchItems_LockedReturnsEmpty(t *testing.T) {
+	// Arrange
+	mockVault, mockClient := newFakeVault(t, newURIItem(testItemID, "https://github.com", "user", "pw"))
+	svc := newTestService(t, mockClient)
+	setVaultLocked(mockVault, true)
+
+	// Act
+	actualUnlocked, actualLocked, actualErr := svc.SearchItems(map[string]string{"service": "github.com"})
+
+	// Assert
+	if actualErr != nil {
+		t.Fatalf("SearchItems = %v, want nil", actualErr)
+	}
+	if len(actualUnlocked) != 0 || len(actualLocked) != 0 {
+		t.Errorf("SearchItems = (%v, %v), want both empty", actualUnlocked, actualLocked)
+	}
+	if actualUnlocked == nil || actualLocked == nil {
+		t.Errorf("SearchItems returned nil slices, want empty slices")
+	}
+}
+
+func TestService_SearchItems_Unlocked(t *testing.T) {
+	// Arrange
+	_, mockClient := newFakeVault(t, newURIItem(testItemID, "https://github.com", "user", "pw"))
+	svc := newTestService(t, mockClient)
+	expectedPath := ItemPathFromID(testItemID)
+
+	// Act
+	actualUnlocked, actualLocked, actualErr := svc.SearchItems(map[string]string{"service": "github.com"})
+
+	// Assert
+	if actualErr != nil {
+		t.Fatalf("SearchItems = %v, want nil", actualErr)
+	}
+	if len(actualUnlocked) != 1 || actualUnlocked[0] != expectedPath {
+		t.Errorf("unlocked = %v, want [%s]", actualUnlocked, expectedPath)
+	}
+	if actualLocked == nil || len(actualLocked) != 0 {
+		t.Errorf("locked = %#v, want empty slice", actualLocked)
+	}
+}
+
+func TestService_LockStateEmitsLocked(t *testing.T) {
+	// Arrange
+	mockVault, mockClient := newFakeVault(t)
+	newTestService(t, mockClient)
+	if _, err := mockClient.IsLocked(t.Context()); err != nil {
+		t.Fatalf("IsLocked = %v", err)
+	}
+	rec := recordEmits(t)
+	setVaultLocked(mockVault, true)
+
+	// Act
+	_, actualErr := mockClient.IsLocked(t.Context())
+
+	// Assert
+	if actualErr != nil {
+		t.Fatalf("IsLocked = %v", actualErr)
+	}
+	actualSignals := rec.Find(DefaultCollectionPath, PropertiesInterface+".PropertiesChanged")
+	if len(actualSignals) != 1 {
+		t.Fatalf("PropertiesChanged signals = %v, want 1", actualSignals)
+	}
+	actualArgs := actualSignals[0]
+	if len(actualArgs) != 3 || actualArgs[0] != CollectionInterface {
+		t.Fatalf("PropertiesChanged args = %v, want interface %q", actualArgs, CollectionInterface)
+	}
+	actualChanged, _ := actualArgs[1].(map[string]dbus.Variant)
+	if locked, ok := actualChanged["Locked"].Value().(bool); !ok || !locked {
+		t.Errorf("changed = %v, want Locked=true", actualChanged)
+	}
+}

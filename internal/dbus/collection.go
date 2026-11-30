@@ -3,6 +3,7 @@ package dbus
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -146,18 +147,22 @@ func (c *Collection) lastSyncUnix(ctx context.Context) int64 {
 	return u
 }
 
-// hasMeaningfulAttrs checks if attrs has at least one identity attribute.
-// This prevents accidental replacement when attrs is empty or only has schema.
+// systemAttrs are item metadata attributes that are never stored and never
+// used for matching.
+var systemAttrs = map[string]bool{"created": true, "modified": true, "locked": true}
+
+// hasMeaningfulAttrs reports whether attrs has a non-empty value for a key
+// other than the schema and system attributes. This prevents accidental
+// replacement when attrs is empty or only has schema.
 func hasMeaningfulAttrs(attrs map[string]string) bool {
-	identityKeys := []string{
-		"label", "service", "domain", "server", "username", "user",
-		mapping.AttrService, mapping.AttrUsername, mapping.AttrDomain,
-		mapping.AttrServer,
-	}
-	for _, key := range identityKeys {
-		if v, ok := attrs[key]; ok && v != "" {
-			return true
+	for key, value := range attrs {
+		if value == "" {
+			continue
 		}
+		if key == mapping.AttrSchema || systemAttrs[key] {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -184,7 +189,24 @@ func (c *Collection) SearchItems(attributes map[string]string) ([]dbus.ObjectPat
 func (c *Collection) CreateItem(properties map[string]dbus.Variant, secret Secret, replace bool, sender dbus.Sender) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
 	ctx := context.Background()
 
-	// Decrypt the secret if using encrypted session
+	label, hasLabel := "Unnamed", false
+	if labelVar, ok := properties[PropItemLabel]; ok {
+		l, ok := labelVar.Value().(string)
+		if !ok {
+			return NoPrompt, NoPrompt, newDBusError(ErrInvalidArgs, "invalid label type")
+		}
+		label, hasLabel = l, true
+	}
+
+	var attrs map[string]string
+	if attrsVar, ok := properties[PropItemAttributes]; ok {
+		a, ok := attrsVar.Value().(map[string]string)
+		if !ok {
+			return NoPrompt, NoPrompt, newDBusError(ErrInvalidArgs, "invalid attributes type: expected map[string]string")
+		}
+		attrs = a
+	}
+
 	session, dbusErr := c.sessionManager.GetSessionOrError(secret.Session, sender)
 	if dbusErr != nil {
 		return NoPrompt, NoPrompt, dbusErr
@@ -194,94 +216,59 @@ func (c *Collection) CreateItem(properties map[string]dbus.Variant, secret Secre
 	if err != nil {
 		return NoPrompt, NoPrompt, toDBusError(fmt.Errorf("failed to decrypt secret: %w", err))
 	}
+	password := string(decryptedValue)
 
-	// Extract label from properties
-	label := "Unnamed"
-	if labelVar, ok := properties[PropItemLabel]; ok {
-		if l, ok := labelVar.Value().(string); ok {
-			label = l
-		}
-	}
-
-	// Extract attributes from properties
-	var attrs map[string]string
-	if attrsVar, ok := properties[PropItemAttributes]; ok {
-		if a, ok := attrsVar.Value().(map[string]string); ok {
-			attrs = a
-		}
-	}
-
-	// Build URI from attributes
-	uri := mapping.BuildURIFromAttributes(attrs)
-	username := mapping.GetUsername(attrs)
-
-	// If replace is true, try to find and update existing item
 	// Only replace if attrs contains meaningful identity attributes
-	if replace && attrs != nil && hasMeaningfulAttrs(attrs) {
-		var items []bitwarden.Item
-		var err error
-		if uri != "" {
-			items, err = c.bwClient.SearchItems(ctx, uri)
-		} else {
-			items, err = c.bwClient.ListItems(ctx)
-		}
+	if replace && hasMeaningfulAttrs(attrs) {
+		// bw serve's url filter honors per-URI match settings, so list all
+		// items and match locally to avoid missing a candidate.
+		before := c.itemManager.Generation()
+		items, err := c.bwClient.ListItems(ctx)
 		if err != nil {
 			// If we can't fetch candidate items, we can't safely replace - fail the operation
 			return NoPrompt, NoPrompt, toDBusError(
 				fmt.Errorf("cannot check for existing items: %w", err))
 		}
-		for _, item := range items {
-			if mapping.MatchesAttributes(&item, attrs) {
-				// Update existing item with all attributes first
-				mapping.UpdateItemFromAttributes(&item, attrs)
-
-				// Then set password and label
-				password := string(decryptedValue)
-				item.Login.Password = &password
-				item.Name = label
-
-				// Use ToUpdateRequest to preserve all fields
-				req := item.ToUpdateRequest()
-
-				updated, err := c.bwClient.UpdateItem(ctx, item.ID, req)
-				if err != nil {
-					return NoPrompt, NoPrompt, toDBusError(err)
-				}
-
-				dbusItem, err := c.itemManager.GetOrCreateItem(updated, c)
-				if err != nil {
-					return NoPrompt, NoPrompt, toDBusError(err)
-				}
-
-				// Emit ItemChanged signal for updated item
-				EmitItemChanged(c.conn, c.path, dbusItem.Path())
-
-				return dbusItem.Path(), NoPrompt, nil
+		reconcileExported(c.itemManager, c, items, before)
+		matchAttrs := maps.Clone(attrs)
+		maps.DeleteFunc(matchAttrs, func(key, _ string) bool { return systemAttrs[key] })
+		for _, candidate := range items {
+			if !mapping.MatchesAttributes(&candidate, matchAttrs) {
+				continue
 			}
+			dbusItem, err := c.itemManager.GetOrCreateItem(&candidate, c)
+			if err != nil {
+				return NoPrompt, NoPrompt, toDBusError(err)
+			}
+			changed := map[string]dbus.Variant{"Attributes": {}}
+			if hasLabel {
+				changed["Label"] = dbus.MakeVariant(label)
+			}
+			if dbusErr := dbusItem.update(ctx, func(item *bitwarden.Item) error {
+				mapping.UpdateItemFromAttributes(item, attrs)
+				if item.Login == nil {
+					item.Login = &bitwarden.Login{}
+				}
+				item.Login.Password = &password
+				if hasLabel {
+					item.Name = label
+				}
+				return nil
+			}, changed); dbusErr != nil {
+				return NoPrompt, NoPrompt, dbusErr
+			}
+			return dbusItem.Path(), NoPrompt, nil
 		}
 	}
 
-	// Create new item
-	password := string(decryptedValue)
-	login := &bitwarden.Login{
-		Password: &password,
-	}
-
-	if username != "" {
-		login.Username = &username
-	}
-
-	if uri != "" {
-		login.URIs = []bitwarden.URI{{URI: uri}}
-	}
-
-	req := bitwarden.CreateItemRequest{
+	item := bitwarden.Item{
 		Type:  bitwarden.ItemTypeLogin,
 		Name:  label,
-		Login: login,
+		Login: &bitwarden.Login{Password: &password},
 	}
+	mapping.UpdateItemFromAttributes(&item, attrs)
 
-	created, err := c.bwClient.CreateItem(ctx, req)
+	created, err := c.bwClient.CreateItem(ctx, item.ToUpdateRequest())
 	if err != nil {
 		return NoPrompt, NoPrompt, toDBusError(err)
 	}
@@ -291,7 +278,6 @@ func (c *Collection) CreateItem(properties map[string]dbus.Variant, secret Secre
 		return NoPrompt, NoPrompt, toDBusError(err)
 	}
 
-	// Emit ItemCreated signal for new item
 	EmitItemCreated(c.conn, c.path, dbusItem.Path())
 
 	return dbusItem.Path(), NoPrompt, nil
@@ -309,29 +295,36 @@ func (c *Collection) Get(iface, property string) (dbus.Variant, *dbus.Error) {
 		return dbus.MakeVariant(uint64(c.lastSyncUnix(context.Background()))), nil
 	}
 
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	ctx := context.Background()
 
 	switch property {
 	case "Items":
-		// Return all item paths, ensuring each item is exported
-		ctx := context.Background()
-		paths, err := getLoginItemPaths(ctx, c.bwClient, c.itemManager, c)
+		paths, err := c.itemPaths(ctx)
 		if err != nil {
 			return dbus.Variant{}, toDBusError(err)
 		}
 		return dbus.MakeVariant(paths), nil
 
 	case "Label":
-		return dbus.MakeVariant(c.label), nil
+		c.mu.RLock()
+		label := c.label
+		c.mu.RUnlock()
+		return dbus.MakeVariant(label), nil
 
 	case "Locked":
-		ctx := context.Background()
 		return dbus.MakeVariant(c.bwClient.IsLockedSafe(ctx)), nil
 
 	default:
 		return dbus.Variant{}, newDBusError(ErrUnknownProperty, "unknown property: "+property)
 	}
+}
+
+// itemPaths returns the exported login item paths, or none while locked.
+func (c *Collection) itemPaths(ctx context.Context) ([]dbus.ObjectPath, error) {
+	if c.bwClient.IsLockedSafe(ctx) {
+		return []dbus.ObjectPath{}, nil
+	}
+	return getLoginItemPaths(ctx, c.bwClient, c.itemManager, c)
 }
 
 // Set implements org.freedesktop.DBus.Properties.Set
@@ -340,16 +333,17 @@ func (c *Collection) Set(iface, property string, value dbus.Variant) *dbus.Error
 		return newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	switch property {
 	case "Label":
 		label, ok := value.Value().(string)
 		if !ok {
 			return newDBusError(ErrInvalidArgs, "invalid label type")
 		}
+		c.mu.Lock()
 		c.label = label
+		c.mu.Unlock()
+		EmitCollectionChanged(c.conn, c.path)
+		EmitPropertiesChanged(c.conn, c.path, CollectionInterface, map[string]dbus.Variant{"Label": dbus.MakeVariant(label)})
 		return nil
 
 	case "Items", "Locked", "Created", "Modified":
@@ -369,22 +363,24 @@ func (c *Collection) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error)
 	// Fetch timestamp outside the lock — it only needs bwClient (immutable).
 	ts := uint64(c.lastSyncUnix(context.Background()))
 
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
 	ctx := context.Background()
 
 	locked := c.bwClient.IsLockedSafe(ctx)
 
-	// Get item paths, using empty list on error
-	paths, err := getLoginItemPaths(ctx, c.bwClient, c.itemManager, c)
-	if err != nil {
-		paths = nil
+	paths := []dbus.ObjectPath{}
+	if !locked {
+		if listed, err := getLoginItemPaths(ctx, c.bwClient, c.itemManager, c); err == nil {
+			paths = listed
+		}
 	}
+
+	c.mu.RLock()
+	label := c.label
+	c.mu.RUnlock()
 
 	props := map[string]dbus.Variant{
 		"Items":    dbus.MakeVariant(paths),
-		"Label":    dbus.MakeVariant(c.label),
+		"Label":    dbus.MakeVariant(label),
 		"Locked":   dbus.MakeVariant(locked),
 		"Created":  dbus.MakeVariant(ts),
 		"Modified": dbus.MakeVariant(ts),

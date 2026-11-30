@@ -721,6 +721,9 @@ func (c *Client) listItemsInternal(ctx context.Context) ([]Item, error) {
 	if err := decodeJSON(resp.Body, &result, "items response"); err != nil {
 		return nil, err
 	}
+	if !result.Success {
+		return nil, errors.New("list items failed")
+	}
 
 	return result.Data.Data, nil
 }

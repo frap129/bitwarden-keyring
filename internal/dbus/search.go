@@ -35,14 +35,19 @@ func searchAndFilterItems(
 	var items []bitwarden.Item
 	var err error
 
-	if uri != "" {
-		items, err = bwClient.SearchItems(ctx, uri)
-	} else {
+	fullList := uri == ""
+	before := itemManager.Generation()
+	if fullList {
 		items, err = bwClient.ListItems(ctx)
+	} else {
+		items, err = bwClient.SearchItems(ctx, uri)
 	}
 
 	if err != nil {
 		return nil, err
+	}
+	if fullList {
+		reconcileExported(itemManager, coll, items, before)
 	}
 
 	var results []dbus.ObjectPath
@@ -73,10 +78,12 @@ func getLoginItemPaths(
 		return nil, fmt.Errorf("collection is nil")
 	}
 
+	before := itemManager.Generation()
 	items, err := bwClient.ListItems(ctx)
 	if err != nil {
 		return nil, err
 	}
+	reconcileExported(itemManager, coll, items, before)
 
 	paths := make([]dbus.ObjectPath, 0, len(items))
 	for _, item := range items {
@@ -90,4 +97,17 @@ func getLoginItemPaths(
 		}
 	}
 	return paths, nil
+}
+
+// reconcileExported unexports items exported by generation before that are
+// missing from items, and emits ItemDeleted for each. items must be the full,
+// unfiltered result of a successful ListItems started after before was read.
+func reconcileExported(itemManager *ItemManager, coll *Collection, items []bitwarden.Item, before uint64) {
+	present := make(map[dbus.ObjectPath]bool, len(items))
+	for _, item := range items {
+		present[ItemPathFromID(item.ID)] = true
+	}
+	for _, path := range itemManager.Reconcile(present, before) {
+		EmitItemDeleted(coll.conn, coll.path, path)
+	}
 }
