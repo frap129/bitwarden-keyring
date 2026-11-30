@@ -27,23 +27,23 @@ func run(args []string) error {
 
 	app := NewApp(cfg)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	if err := app.Start(ctx); err != nil {
+		stop()
+		if stopErr := app.Stop(); stopErr != nil {
+			logging.L.Warn("warning during shutdown", "error", stopErr)
+		}
 		return fmt.Errorf("failed to start: %w", err)
 	}
-
-	// Wait for shutdown signal
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigChan)
 
 	var runErr error
 loop:
 	for {
 		select {
-		case <-sigChan:
+		case <-ctx.Done():
+			stop()
 			fmt.Println()
 			logging.L.Info("shutting down")
 			break loop

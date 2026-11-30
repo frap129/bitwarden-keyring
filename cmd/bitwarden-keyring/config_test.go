@@ -90,6 +90,8 @@ func TestValidateConfig(t *testing.T) {
 			name: "valid config with defaults",
 			config: Config{
 				BWPort:             8087,
+				BWStartTimeout:     10 * time.Second,
+				NoctaliaTimeout:    120 * time.Second,
 				SessionStore:       "memory",
 				MaxPasswordRetries: 3,
 			},
@@ -99,6 +101,8 @@ func TestValidateConfig(t *testing.T) {
 			name: "valid config with file store",
 			config: Config{
 				BWPort:             8087,
+				BWStartTimeout:     10 * time.Second,
+				NoctaliaTimeout:    120 * time.Second,
 				SessionStore:       "file",
 				MaxPasswordRetries: 3,
 			},
@@ -108,8 +112,11 @@ func TestValidateConfig(t *testing.T) {
 			name: "valid config with systemd path",
 			config: Config{
 				BWPort:                 8087,
+				BWStartTimeout:         10 * time.Second,
+				NoctaliaTimeout:        120 * time.Second,
 				SessionStore:           "memory",
 				SystemdAskPasswordPath: "/usr/bin/systemd-ask-password",
+				MaxPasswordRetries:     3,
 			},
 			wantErr: false,
 		},
@@ -561,5 +568,35 @@ func TestConfig_Version(t *testing.T) {
 
 	if cfg.Version != version {
 		t.Errorf("Version = %s, want %s", cfg.Version, version)
+	}
+}
+
+func TestConfigFromArgs_RejectsInvalidValues(t *testing.T) {
+	tests := []struct {
+		inputArg     string
+		expectedFlag string
+	}{
+		{"--bw-port=-1", "--bw-port"},
+		{"--bw-port=70000", "--bw-port"},
+		{"--port=70000", "--port"},
+		{"--port=-5", "--port"},
+		{"--bw-start-timeout=0s", "--bw-start-timeout"},
+		{"--noctalia-timeout=-1s", "--noctalia-timeout"},
+		{"--max-password-retries=0", "--max-password-retries"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.inputArg, func(t *testing.T) {
+			// Act
+			_, actualErr := ConfigFromArgs([]string{tt.inputArg})
+
+			// Assert
+			if actualErr == nil {
+				t.Fatalf("ConfigFromArgs(%q) error = nil, want error", tt.inputArg)
+			}
+			if !strings.Contains(actualErr.Error(), tt.expectedFlag) {
+				t.Errorf("ConfigFromArgs(%q) error = %v, want error containing %q", tt.inputArg, actualErr, tt.expectedFlag)
+			}
+		})
 	}
 }

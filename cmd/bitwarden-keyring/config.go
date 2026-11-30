@@ -13,9 +13,8 @@ import (
 	"github.com/joe/bitwarden-keyring/internal/logging"
 )
 
-const (
-	version = "0.7.0"
-)
+// version is overridden at release build time via -ldflags "-X main.version=...".
+var version = "dev"
 
 // validComponents defines the supported component names
 var validComponents = map[string]bool{
@@ -135,6 +134,16 @@ func validateConfig(cfg *Config) error {
 		return fmt.Errorf("--session-store must be 'memory' or 'file', got: %s", cfg.SessionStore)
 	}
 
+	if cfg.BWStartTimeout <= 0 {
+		return fmt.Errorf("--bw-start-timeout must be positive, got: %s", cfg.BWStartTimeout)
+	}
+	if cfg.NoctaliaTimeout <= 0 {
+		return fmt.Errorf("--noctalia-timeout must be positive, got: %s", cfg.NoctaliaTimeout)
+	}
+	if cfg.MaxPasswordRetries <= 0 {
+		return fmt.Errorf("--max-password-retries must be positive, got: %d", cfg.MaxPasswordRetries)
+	}
+
 	return nil
 }
 
@@ -167,6 +176,16 @@ func ConfigFromArgs(args []string) (Config, error) {
 			return Config{}, err
 		}
 		return Config{}, fmt.Errorf("failed to parse flags: %w", err)
+	}
+
+	// Validate port flags before auto-selection (0 means auto)
+	for _, p := range []struct {
+		name  string
+		value int
+	}{{"--bw-port", *fBwPort}, {"--port", *fPort}} {
+		if p.value < 0 || p.value > 65535 {
+			return Config{}, fmt.Errorf("%s must be between 1 and 65535, got: %d", p.name, p.value)
+		}
 	}
 
 	// Select port (handles deprecated flag and auto-selection)
