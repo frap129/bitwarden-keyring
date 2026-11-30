@@ -386,6 +386,7 @@ onCommand = function(value)
   value = nil
   if not encoded or type(body) ~= "string" then
     body = nil
+    clearMatchingCommand(id)
     return
   end
 

@@ -247,6 +247,11 @@ function onClose()
   panelRequestId = nil
   clearPassword()
   clearOwnedPanelMarker(closingRequestId, closingInstanceId)
+  local current = noctalia.state.get("command")
+  if closingRequestId ~= nil and type(current) == "table" and current.action == "submit" and current.id == closingRequestId then
+    noctalia.state.set("command", nil)
+  end
+  current = nil
 end
 
 function onAuthChanged(value)

@@ -323,11 +323,58 @@ func assertPanelSource(t *testing.T, source string) {
 		t.Error("panel.luau must ownership-guard heartbeat and auth marker updates")
 	}
 	closeCallback := regexp.MustCompile(`(?s)function onClose\(\)(.*?)\nend`).FindStringSubmatch(source)
-	if len(closeCallback) != 2 || strings.Contains(closeCallback[1], `state.set("command"`) || strings.Contains(closeCallback[1], `action = "cancel"`) {
+	if len(closeCallback) != 2 || strings.Contains(closeCallback[1], `state.set("command", {`) || strings.Contains(closeCallback[1], `action = "cancel"`) {
 		t.Error("panel.luau onClose must never publish cancellation")
 	}
 	if strings.Count(source, `capturedInputKey ~= inputKey or auth == nil or capturedId ~= auth.id`) != 2 {
 		t.Error("panel.luau must generation- and ID-guard both input callbacks")
+	}
+}
+
+func readPluginSource(t *testing.T, name string) string {
+	t.Helper()
+	contents, err := os.ReadFile(filepath.Join(repositoryRoot(t), "noctalia-bitwarden-keyring", name))
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return string(contents)
+}
+
+func TestPanelCloseClearsOwnSubmitCommand(t *testing.T) {
+	// Arrange
+	inputSource := readPluginSource(t, "panel.luau")
+
+	// Act
+	actualOnClose := regexp.MustCompile(`(?s)function onClose\(\)(.*?)\nend`).FindStringSubmatch(inputSource)
+
+	// Assert
+	if len(actualOnClose) != 2 {
+		t.Fatal("panel.luau must define inspectable onClose")
+	}
+	expectedGuard := regexp.MustCompile(`(?s)type\(current\) == "table" and current\.action == "submit" and current\.id == closingRequestId then\s+noctalia\.state\.set\("command", nil\)`)
+	if !expectedGuard.MatchString(actualOnClose[1]) {
+		t.Error(`panel.luau onClose must clear only its own submit command via noctalia.state.set("command", nil)`)
+	}
+	if strings.Contains(actualOnClose[1], `action = "cancel"`) || regexp.MustCompile(`state\.set\("command", \{`).MatchString(actualOnClose[1]) {
+		t.Error("panel.luau onClose must never publish a command")
+	}
+}
+
+func TestServiceEncodeFailureClearsCommand(t *testing.T) {
+	// Arrange
+	inputSource := readPluginSource(t, "service.luau")
+
+	// Act
+	actualBlock := regexp.MustCompile(`(?s)if not encoded or type\(body\) ~= "string" then(.*?)\n  end`).FindStringSubmatch(inputSource)
+
+	// Assert
+	if len(actualBlock) != 2 {
+		t.Fatal("service.luau must define inspectable encode failure block")
+	}
+	clearIndex := strings.Index(actualBlock[1], "clearMatchingCommand(id)")
+	returnIndex := strings.Index(actualBlock[1], "return")
+	if clearIndex < 0 || returnIndex < 0 || clearIndex > returnIndex {
+		t.Error("service.luau encode failure must call clearMatchingCommand(id) before return")
 	}
 }
 
