@@ -181,11 +181,11 @@ func (c *Collection) SearchItems(attributes map[string]string) ([]dbus.ObjectPat
 }
 
 // CreateItem creates a new item in the collection (D-Bus method)
-func (c *Collection) CreateItem(properties map[string]dbus.Variant, secret Secret, replace bool) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+func (c *Collection) CreateItem(properties map[string]dbus.Variant, secret Secret, replace bool, sender dbus.Sender) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
 	ctx := context.Background()
 
 	// Decrypt the secret if using encrypted session
-	session, dbusErr := c.sessionManager.GetSessionOrError(secret.Session)
+	session, dbusErr := c.sessionManager.GetSessionOrError(secret.Session, sender)
 	if dbusErr != nil {
 		return NoPrompt, NoPrompt, dbusErr
 	}

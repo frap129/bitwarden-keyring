@@ -1,9 +1,10 @@
 package dbus
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"sync"
-	"sync/atomic"
 
 	"github.com/godbus/dbus/v5"
 
@@ -20,7 +21,9 @@ type Session struct {
 	conn      *dbus.Conn
 	path      dbus.ObjectPath
 	algorithm string
-	aesKey    []byte          // AES key for encrypted sessions (nil for plain)
+	owner     string // unique bus name of the creating peer
+	keyMu     sync.Mutex
+	aesKey    []byte          // AES key for encrypted sessions (nil for plain or closed)
 	manager   *SessionManager // back-reference for cleanup
 }
 
@@ -28,7 +31,6 @@ type Session struct {
 type SessionManager struct {
 	conn         *dbus.Conn
 	sessions     map[dbus.ObjectPath]*Session
-	counter      uint64
 	mu           sync.RWMutex
 	exportFunc   func(*Session) error                            // for testing; defaults to exportSession
 	unexportFunc func(*dbus.Conn, dbus.ObjectPath, string, bool) // for testing; defaults to unexportDBusObject
@@ -43,10 +45,13 @@ func NewSessionManager(conn *dbus.Conn) *SessionManager {
 }
 
 // CreateSession creates a new session with the given algorithm
-// input is the client's DH public key for encrypted sessions
-func (sm *SessionManager) CreateSession(algorithm string, input []byte) (*Session, dbus.Variant, error) {
-	id := atomic.AddUint64(&sm.counter, 1)
-	path := dbus.ObjectPath(fmt.Sprintf("%s%d", SessionPath, id))
+// input is the client's DH public key for encrypted sessions; owner is the caller's unique bus name.
+func (sm *SessionManager) CreateSession(algorithm string, input []byte, owner string) (*Session, dbus.Variant, error) {
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		return nil, dbus.Variant{}, fmt.Errorf("generate session id: %w", err)
+	}
+	path := dbus.ObjectPath(SessionPath + hex.EncodeToString(id))
 
 	var aesKey []byte
 	var output dbus.Variant
@@ -81,6 +86,7 @@ func (sm *SessionManager) CreateSession(algorithm string, input []byte) (*Sessio
 		conn:      sm.conn,
 		path:      path,
 		algorithm: algorithm,
+		owner:     owner,
 		aesKey:    aesKey,
 		manager:   sm, // back-reference for cleanup
 	}
@@ -112,12 +118,11 @@ func (sm *SessionManager) GetSession(path dbus.ObjectPath) (*Session, bool) {
 	return session, ok
 }
 
-// GetSessionOrError retrieves a session by path or returns a D-Bus error.
-// This is a convenience wrapper for D-Bus methods that need to validate sessions.
-func (sm *SessionManager) GetSessionOrError(path dbus.ObjectPath) (*Session, *dbus.Error) {
+// GetSessionOrError returns the session at path if it exists and belongs to sender.
+func (sm *SessionManager) GetSessionOrError(path dbus.ObjectPath, sender dbus.Sender) (*Session, *dbus.Error) {
 	session, ok := sm.GetSession(path)
-	if !ok {
-		return nil, &dbus.Error{Name: ErrNoSession, Body: []interface{}{"Invalid session"}}
+	if !ok || session.owner != string(sender) {
+		return nil, newDBusError(ErrNoSession, "Invalid session")
 	}
 	return session, nil
 }
@@ -143,6 +148,11 @@ func (sm *SessionManager) CloseSession(path dbus.ObjectPath) error {
 		return fmt.Errorf("session not found: %s", path)
 	}
 
+	session.keyMu.Lock()
+	clear(session.aesKey)
+	session.aesKey = nil
+	session.keyMu.Unlock()
+
 	// Unexport all session D-Bus interfaces
 	unexportFn := sm.unexportFunc
 	if unexportFn == nil {
@@ -151,6 +161,22 @@ func (sm *SessionManager) CloseSession(path dbus.ObjectPath) error {
 	unexportFn(sm.conn, session.path, SessionInterface, false)
 
 	return nil
+}
+
+// CloseSessionsOwnedBy closes every session created by owner.
+func (sm *SessionManager) CloseSessionsOwnedBy(owner string) {
+	sm.mu.RLock()
+	var paths []dbus.ObjectPath
+	for path, session := range sm.sessions {
+		if session.owner == owner {
+			paths = append(paths, path)
+		}
+	}
+	sm.mu.RUnlock()
+
+	for _, path := range paths {
+		_ = sm.CloseSession(path)
+	}
 }
 
 // exportSession exports a session object to D-Bus
@@ -180,6 +206,8 @@ func (s *Session) EncryptSecret(plaintext []byte) ([]byte, []byte, error) {
 		return plaintext, []byte{}, nil
 	}
 
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
 	if s.aesKey == nil {
 		return nil, nil, fmt.Errorf("session not initialized for encryption")
 	}
@@ -198,6 +226,8 @@ func (s *Session) DecryptSecret(ciphertext, parameters []byte) ([]byte, error) {
 		return ciphertext, nil
 	}
 
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
 	if s.aesKey == nil {
 		return nil, fmt.Errorf("session not initialized for decryption")
 	}
@@ -205,8 +235,11 @@ func (s *Session) DecryptSecret(ciphertext, parameters []byte) ([]byte, error) {
 	return crypto.Decrypt(ciphertext, s.aesKey, parameters)
 }
 
-// Close closes the session (D-Bus method)
-func (s *Session) Close() *dbus.Error {
+// Close closes the session (D-Bus method); only the owner may close it.
+func (s *Session) Close(sender dbus.Sender) *dbus.Error {
+	if s.owner != string(sender) {
+		return newDBusError(ErrNoSession, "Invalid session")
+	}
 	if s.manager != nil {
 		_ = s.manager.CloseSession(s.path)
 	}

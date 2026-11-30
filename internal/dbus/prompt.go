@@ -19,6 +19,7 @@ type Prompt struct {
 	path      dbus.ObjectPath
 	bwClient  *bitwarden.Client
 	objects   []dbus.ObjectPath
+	owner     string // unique bus name of the creating peer
 	done      bool
 	mu        sync.Mutex
 	startOnce sync.Once
@@ -46,8 +47,8 @@ func NewPromptManager(conn *dbus.Conn, bwClient *bitwarden.Client) *PromptManage
 	}
 }
 
-// CreateUnlockPrompt creates a prompt for unlocking
-func (pm *PromptManager) CreateUnlockPrompt(objects []dbus.ObjectPath) (*Prompt, error) {
+// CreateUnlockPrompt creates a prompt for unlocking; owner is the caller's unique bus name.
+func (pm *PromptManager) CreateUnlockPrompt(objects []dbus.ObjectPath, owner string) (*Prompt, error) {
 	id := atomic.AddUint64(&pm.counter, 1)
 	path := dbus.ObjectPath(fmt.Sprintf("%s%d", PromptPath, id))
 
@@ -56,6 +57,7 @@ func (pm *PromptManager) CreateUnlockPrompt(objects []dbus.ObjectPath) (*Prompt,
 		path:     path,
 		bwClient: pm.bwClient,
 		objects:  objects,
+		owner:    owner,
 		manager:  pm, // back-reference for cleanup
 	}
 
@@ -95,6 +97,29 @@ func (pm *PromptManager) RemovePrompt(path dbus.ObjectPath) {
 	}
 }
 
+// RemovePromptsOwnedBy silently dismisses every prompt created by owner.
+func (pm *PromptManager) RemovePromptsOwnedBy(owner string) {
+	pm.mu.RLock()
+	var owned []*Prompt
+	for _, prompt := range pm.prompts {
+		if prompt.owner == owner {
+			owned = append(owned, prompt)
+		}
+	}
+	pm.mu.RUnlock()
+
+	for _, prompt := range owned {
+		prompt.mu.Lock()
+		prompt.done = true
+		cancel := prompt.cancel
+		prompt.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		pm.RemovePrompt(prompt.path)
+	}
+}
+
 // Path returns the prompt's object path
 func (p *Prompt) Path() dbus.ObjectPath {
 	return p.path
@@ -111,10 +136,13 @@ func (p *Prompt) Prompt(windowID string) *dbus.Error {
 
 	// Use sync.Once to ensure only one unlock goroutine starts
 	p.startOnce.Do(func() {
-		ctx, cancel := context.WithCancel(context.Background())
 		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.done {
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
 		p.cancel = cancel
-		p.mu.Unlock()
 		go p.doUnlock(ctx)
 	})
 

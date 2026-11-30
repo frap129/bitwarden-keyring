@@ -156,7 +156,7 @@ func TestPrompt_Dismiss_EmitsCompletedWithoutConnection(t *testing.T) {
 	recorder := recordEmits(t)
 	_, mockClient := newFakeVault(t)
 	svc := newTestService(t, mockClient)
-	prompt, err := svc.promptManager.CreateUnlockPrompt([]dbus.ObjectPath{DefaultCollectionPath})
+	prompt, err := svc.promptManager.CreateUnlockPrompt([]dbus.ObjectPath{DefaultCollectionPath}, ":1.1")
 	if err != nil {
 		t.Fatalf("CreateUnlockPrompt: %v", err)
 	}

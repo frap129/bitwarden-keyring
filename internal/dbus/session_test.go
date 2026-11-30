@@ -2,10 +2,13 @@ package dbus
 
 import (
 	"bytes"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/godbus/dbus/v5"
 
+	"github.com/joe/bitwarden-keyring/internal/bitwarden"
 	"github.com/joe/bitwarden-keyring/internal/crypto"
 )
 
@@ -28,7 +31,7 @@ func TestCreateSession_Plain(t *testing.T) {
 	mockExport := &mockSessionExport{}
 	sm.exportFunc = mockExport.export
 
-	session, output, err := sm.CreateSession(AlgorithmPlain, []byte{})
+	session, output, err := sm.CreateSession(AlgorithmPlain, []byte{}, testOwner)
 	if err != nil {
 		t.Fatalf("CreateSession(plain) failed: %v", err)
 	}
@@ -82,7 +85,7 @@ func TestCreateSession_DH(t *testing.T) {
 		t.Fatalf("failed to generate client key pair: %v", err)
 	}
 
-	session, output, err := sm.CreateSession(AlgorithmDH, clientKeyPair.PublicKey)
+	session, output, err := sm.CreateSession(AlgorithmDH, clientKeyPair.PublicKey, testOwner)
 	if err != nil {
 		t.Fatalf("CreateSession(DH) failed: %v", err)
 	}
@@ -142,7 +145,7 @@ func TestEncryptDecrypt_RoundTrip(t *testing.T) {
 	}
 
 	// Create server session (this generates server's key pair and derives AES key)
-	session, output, err := sm.CreateSession(AlgorithmDH, clientKeyPair.PublicKey)
+	session, output, err := sm.CreateSession(AlgorithmDH, clientKeyPair.PublicKey, testOwner)
 	if err != nil {
 		t.Fatalf("CreateSession(DH) failed: %v", err)
 	}
@@ -205,13 +208,13 @@ func TestGetSessionOrError(t *testing.T) {
 	sm.exportFunc = mockExport.export
 
 	// Create a session first
-	session, _, err := sm.CreateSession(AlgorithmPlain, []byte{})
+	session, _, err := sm.CreateSession(AlgorithmPlain, []byte{}, testOwner)
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
 
 	// Test with valid session ID
-	retrieved, dbusErr := sm.GetSessionOrError(session.path)
+	retrieved, dbusErr := sm.GetSessionOrError(session.path, testOwner)
 	if dbusErr != nil {
 		t.Errorf("GetSessionOrError(valid) returned error: %v", dbusErr)
 	}
@@ -221,7 +224,7 @@ func TestGetSessionOrError(t *testing.T) {
 
 	// Test with invalid session ID
 	invalidPath := dbus.ObjectPath("/org/freedesktop/secrets/session/99999")
-	retrieved, dbusErr = sm.GetSessionOrError(invalidPath)
+	retrieved, dbusErr = sm.GetSessionOrError(invalidPath, testOwner)
 	if dbusErr == nil {
 		t.Error("GetSessionOrError(invalid) should return error")
 	}
@@ -238,7 +241,7 @@ func TestCreateSession_ExportFailure(t *testing.T) {
 	mockExport := &mockSessionExport{shouldFail: true}
 	sm.exportFunc = mockExport.export
 
-	_, _, err := sm.CreateSession(AlgorithmPlain, []byte{})
+	_, _, err := sm.CreateSession(AlgorithmPlain, []byte{}, testOwner)
 	if err == nil {
 		t.Error("CreateSession should fail when export fails")
 	}
@@ -246,35 +249,6 @@ func TestCreateSession_ExportFailure(t *testing.T) {
 	// Verify session was not stored
 	if sm.SessionCount() != 0 {
 		t.Error("session should not be stored when export fails")
-	}
-}
-
-func TestCreateSession_CounterIncrement(t *testing.T) {
-	sm := NewSessionManager(nil)
-	mockExport := &mockSessionExport{}
-	sm.exportFunc = mockExport.export
-
-	session1, _, err := sm.CreateSession(AlgorithmPlain, []byte{})
-	if err != nil {
-		t.Fatalf("CreateSession failed: %v", err)
-	}
-	session2, _, err := sm.CreateSession(AlgorithmPlain, []byte{})
-	if err != nil {
-		t.Fatalf("CreateSession failed: %v", err)
-	}
-	session3, _, err := sm.CreateSession(AlgorithmPlain, []byte{})
-	if err != nil {
-		t.Fatalf("CreateSession failed: %v", err)
-	}
-
-	// Verify paths are unique
-	paths := map[dbus.ObjectPath]bool{
-		session1.path: true,
-		session2.path: true,
-		session3.path: true,
-	}
-	if len(paths) != 3 {
-		t.Error("session paths should be unique")
 	}
 }
 
@@ -287,7 +261,7 @@ func TestSession_Close(t *testing.T) {
 	// Mock the unexport function to avoid needing a real D-Bus connection
 	sm.unexportFunc = func(conn *dbus.Conn, path dbus.ObjectPath, iface string, all bool) {}
 
-	session, _, err := sm.CreateSession(AlgorithmPlain, []byte{})
+	session, _, err := sm.CreateSession(AlgorithmPlain, []byte{}, testOwner)
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
@@ -316,7 +290,7 @@ func TestSession_PlainEncryption(t *testing.T) {
 	mockExport := &mockSessionExport{}
 	sm.exportFunc = mockExport.export
 
-	session, _, err := sm.CreateSession(AlgorithmPlain, []byte{})
+	session, _, err := sm.CreateSession(AlgorithmPlain, []byte{}, testOwner)
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
@@ -352,7 +326,7 @@ func TestSession_Properties(t *testing.T) {
 	sm.exportFunc = mockExport.export
 
 	// Test plain session properties
-	plainSession, _, err := sm.CreateSession(AlgorithmPlain, []byte{})
+	plainSession, _, err := sm.CreateSession(AlgorithmPlain, []byte{}, testOwner)
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
@@ -372,7 +346,7 @@ func TestSession_Properties(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateDHKeyPair failed: %v", err)
 	}
-	dhSession, _, err := sm.CreateSession(AlgorithmDH, clientKeyPair.PublicKey)
+	dhSession, _, err := sm.CreateSession(AlgorithmDH, clientKeyPair.PublicKey, testOwner)
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
@@ -393,13 +367,13 @@ func TestSession_DHInvalidKey(t *testing.T) {
 	sm := NewSessionManager(nil)
 
 	// Test with invalid public key (too short)
-	_, _, err := sm.CreateSession(AlgorithmDH, []byte{0x01})
+	_, _, err := sm.CreateSession(AlgorithmDH, []byte{0x01}, testOwner)
 	if err == nil {
 		t.Error("CreateSession should fail with invalid public key")
 	}
 
 	// Test with empty public key
-	_, _, err = sm.CreateSession(AlgorithmDH, []byte{})
+	_, _, err = sm.CreateSession(AlgorithmDH, []byte{}, testOwner)
 	if err == nil {
 		t.Error("CreateSession should fail with empty public key")
 	}
@@ -432,5 +406,190 @@ func TestCloseSession_NotFound(t *testing.T) {
 	err := sm.CloseSession(invalidPath)
 	if err == nil {
 		t.Error("CloseSession should return error for non-existent session")
+	}
+}
+
+const testOwner = ":1.1"
+
+func newTestSessionManager() *SessionManager {
+	sm := NewSessionManager(nil)
+	sm.exportFunc = func(*Session) error { return nil }
+	sm.unexportFunc = func(*dbus.Conn, dbus.ObjectPath, string, bool) {}
+	return sm
+}
+
+func TestSession_OwnerEnforced(t *testing.T) {
+	// Arrange
+	sm := newTestSessionManager()
+	inputOwner := ":1.10"
+	inputOther := dbus.Sender(":1.11")
+	session, _, err := sm.CreateSession(AlgorithmPlain, nil, inputOwner)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Act
+	actualSession, actualGetErr := sm.GetSessionOrError(session.Path(), inputOther)
+	actualForeignCloseErr := session.Close(inputOther)
+	actualCountAfterForeign := sm.SessionCount()
+	actualOwnerCloseErr := session.Close(dbus.Sender(inputOwner))
+	actualCountAfterOwner := sm.SessionCount()
+
+	// Assert
+	if actualSession != nil || actualGetErr == nil || actualGetErr.Name != ErrNoSession {
+		t.Errorf("GetSessionOrError(foreign) = %v, %v; want nil, %s", actualSession, actualGetErr, ErrNoSession)
+	}
+	if actualForeignCloseErr == nil || actualForeignCloseErr.Name != ErrNoSession {
+		t.Errorf("Close(foreign) = %v; want %s", actualForeignCloseErr, ErrNoSession)
+	}
+	if actualCountAfterForeign != 1 {
+		t.Errorf("SessionCount after foreign Close = %d; want 1", actualCountAfterForeign)
+	}
+	if actualOwnerCloseErr != nil {
+		t.Errorf("Close(owner) = %v; want nil", actualOwnerCloseErr)
+	}
+	if actualCountAfterOwner != 0 {
+		t.Errorf("SessionCount after owner Close = %d; want 0", actualCountAfterOwner)
+	}
+}
+
+func TestSession_PathsAreUnguessable(t *testing.T) {
+	// Arrange
+	sm := newTestSessionManager()
+	expectedSuffix := regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+	// Act
+	first, _, err1 := sm.CreateSession(AlgorithmPlain, nil, testOwner)
+	second, _, err2 := sm.CreateSession(AlgorithmPlain, nil, testOwner)
+
+	// Assert
+	if err1 != nil || err2 != nil {
+		t.Fatalf("CreateSession: %v, %v", err1, err2)
+	}
+	if first.Path() == second.Path() {
+		t.Errorf("session paths are equal: %s", first.Path())
+	}
+	for _, path := range []dbus.ObjectPath{first.Path(), second.Path()} {
+		suffix, ok := strings.CutPrefix(string(path), SessionPath)
+		if !ok || !expectedSuffix.MatchString(suffix) {
+			t.Errorf("session path %q: want %s + 32 lowercase hex chars", path, SessionPath)
+		}
+	}
+}
+
+func TestCloseSessionsOwnedBy(t *testing.T) {
+	// Arrange
+	sm := newTestSessionManager()
+	for _, owner := range []string{":1.A", ":1.A", ":1.B"} {
+		if _, _, err := sm.CreateSession(AlgorithmPlain, nil, owner); err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+	}
+
+	// Act
+	sm.CloseSessionsOwnedBy(":1.A")
+
+	// Assert
+	if actual := sm.SessionCount(); actual != 1 {
+		t.Errorf("SessionCount = %d; want 1", actual)
+	}
+}
+
+func TestSecretMethods_RejectForeignSession(t *testing.T) {
+	// Arrange
+	inputPassword := "hunter2"
+	_, mockClient := newFakeVault(t, bitwarden.Item{
+		ID: "11111111-1111-1111-1111-111111111111", Type: bitwarden.ItemTypeLogin, Name: "example",
+		Login: &bitwarden.Login{Password: &inputPassword},
+	})
+	svc := newTestService(t, mockClient)
+	coll, ok := svc.collectionManager.GetCollection(DefaultCollectionPath)
+	if !ok {
+		t.Fatal("default collection missing")
+	}
+	items, err := mockClient.ListItems(t.Context())
+	if err != nil || len(items) != 1 {
+		t.Fatalf("ListItems = %v, %v", items, err)
+	}
+	item, err := svc.itemManager.GetOrCreateItem(&items[0], coll)
+	if err != nil {
+		t.Fatalf("GetOrCreateItem: %v", err)
+	}
+	session, _, err := svc.sessionManager.CreateSession(AlgorithmPlain, nil, ":1.5")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	inputSender := dbus.Sender(":1.6")
+	inputSecret := Secret{Session: session.Path(), Value: []byte("new"), ContentType: "text/plain"}
+
+	tests := []struct {
+		name string
+		act  func() *dbus.Error
+	}{
+		{"GetSecret", func() *dbus.Error { _, e := item.GetSecret(session.Path(), inputSender); return e }},
+		{"SetSecret", func() *dbus.Error { return item.SetSecret(inputSecret, inputSender) }},
+		{"CreateItem", func() *dbus.Error {
+			_, _, e := coll.CreateItem(map[string]dbus.Variant{}, inputSecret, false, inputSender)
+			return e
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Act
+			actualErr := tt.act()
+
+			// Assert
+			if actualErr == nil || actualErr.Name != ErrNoSession {
+				t.Errorf("%s = %v; want %s", tt.name, actualErr, ErrNoSession)
+			}
+		})
+	}
+
+	t.Run("GetSecrets", func(t *testing.T) {
+		// Act
+		actualSecrets, actualErr := svc.GetSecrets([]dbus.ObjectPath{item.Path()}, session.Path(), inputSender)
+
+		// Assert
+		if actualErr == nil || actualErr.Name != ErrNoSession {
+			t.Errorf("GetSecrets err = %v; want %s", actualErr, ErrNoSession)
+		}
+		if len(actualSecrets) != 0 {
+			t.Errorf("GetSecrets returned secrets: %v", actualSecrets)
+		}
+	})
+
+	t.Run("owner GetSecret succeeds", func(t *testing.T) {
+		// Act
+		actualSecret, actualErr := item.GetSecret(session.Path(), ":1.5")
+
+		// Assert
+		if actualErr != nil {
+			t.Fatalf("GetSecret(owner) = %v", actualErr)
+		}
+		if string(actualSecret.Value) != inputPassword {
+			t.Errorf("GetSecret(owner) value = %q; want %q", actualSecret.Value, inputPassword)
+		}
+	})
+}
+
+func TestCloseSession_ZeroesAESKey(t *testing.T) {
+	// Arrange
+	sm := newTestSessionManager()
+	dummyKeyPair, err := crypto.GenerateDHKeyPair([]byte{0x02})
+	if err != nil {
+		t.Fatalf("GenerateDHKeyPair: %v", err)
+	}
+	session, _, err := sm.CreateSession(AlgorithmDH, dummyKeyPair.PublicKey, testOwner)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	actualKey := session.aesKey
+
+	// Act
+	sm.CloseSessionsOwnedBy(testOwner)
+
+	// Assert
+	if len(actualKey) == 0 || !bytes.Equal(actualKey, make([]byte, len(actualKey))) {
+		t.Errorf("aesKey after close = %x; want all zero", actualKey)
 	}
 }

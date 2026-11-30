@@ -227,7 +227,7 @@ func (i *Item) Delete() (dbus.ObjectPath, *dbus.Error) {
 }
 
 // GetSecret returns the item's secret (D-Bus method)
-func (i *Item) GetSecret(sessionPath dbus.ObjectPath) (Secret, *dbus.Error) {
+func (i *Item) GetSecret(sessionPath dbus.ObjectPath, sender dbus.Sender) (Secret, *dbus.Error) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 
@@ -236,7 +236,7 @@ func (i *Item) GetSecret(sessionPath dbus.ObjectPath) (Secret, *dbus.Error) {
 	}
 
 	// Get session for encryption
-	session, dbusErr := i.sessionManager.GetSessionOrError(sessionPath)
+	session, dbusErr := i.sessionManager.GetSessionOrError(sessionPath, sender)
 	if dbusErr != nil {
 		return Secret{}, dbusErr
 	}
@@ -260,11 +260,11 @@ func (i *Item) GetSecret(sessionPath dbus.ObjectPath) (Secret, *dbus.Error) {
 }
 
 // SetSecret sets the item's secret (D-Bus method)
-func (i *Item) SetSecret(secret Secret) *dbus.Error {
+func (i *Item) SetSecret(secret Secret, sender dbus.Sender) *dbus.Error {
 	ctx := context.Background()
 
 	// Decrypt the secret if using encrypted session
-	session, dbusErr := i.sessionManager.GetSessionOrError(secret.Session)
+	session, dbusErr := i.sessionManager.GetSessionOrError(secret.Session, sender)
 	if dbusErr != nil {
 		return dbusErr
 	}

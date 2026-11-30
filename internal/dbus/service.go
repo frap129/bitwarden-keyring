@@ -118,11 +118,59 @@ func (s *Service) Export() error {
 		return fmt.Errorf("bus name %s already taken", BusName)
 	}
 
+	return s.watchDisconnects()
+}
+
+// watchDisconnects cleans up sessions and prompts of peers that leave the bus.
+func (s *Service) watchDisconnects() error {
+	if err := s.conn.AddMatchSignal(
+		dbus.WithMatchSender(busDaemonName),
+		dbus.WithMatchObjectPath(busDaemonPath),
+		dbus.WithMatchInterface(busDaemonName),
+		dbus.WithMatchMember("NameOwnerChanged"),
+	); err != nil {
+		return fmt.Errorf("failed to watch NameOwnerChanged: %w", err)
+	}
+
+	ch := make(chan *dbus.Signal, 16)
+	s.conn.Signal(ch)
+	go func() {
+		// ch is closed by godbus when the connection closes.
+		for sig := range ch {
+			s.handleSignal(sig)
+		}
+	}()
 	return nil
 }
 
+const (
+	busDaemonName = "org.freedesktop.DBus"
+	busDaemonPath = dbus.ObjectPath("/org/freedesktop/DBus")
+)
+
+// handleSignal acts on NameOwnerChanged only when it comes from the bus daemon itself.
+func (s *Service) handleSignal(sig *dbus.Signal) {
+	if sig.Sender != busDaemonName || sig.Path != busDaemonPath || sig.Name != busDaemonName+".NameOwnerChanged" {
+		return
+	}
+	var name, oldOwner, newOwner string
+	if err := dbus.Store(sig.Body, &name, &oldOwner, &newOwner); err != nil {
+		return
+	}
+	s.handleNameOwnerChanged(name, oldOwner, newOwner)
+}
+
+// handleNameOwnerChanged drops the sessions and prompts of a disconnected unique name.
+func (s *Service) handleNameOwnerChanged(name, oldOwner, newOwner string) {
+	if name != oldOwner || newOwner != "" {
+		return
+	}
+	s.sessionManager.CloseSessionsOwnedBy(name)
+	s.promptManager.RemovePromptsOwnedBy(name)
+}
+
 // OpenSession opens a new session (D-Bus method)
-func (s *Service) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
+func (s *Service) OpenSession(algorithm string, input dbus.Variant, sender dbus.Sender) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
 	// Extract input bytes (client's DH public key for encrypted sessions)
 	var inputBytes []byte
 	if input.Value() != nil {
@@ -134,7 +182,7 @@ func (s *Service) OpenSession(algorithm string, input dbus.Variant) (dbus.Varian
 		}
 	}
 
-	session, output, err := s.sessionManager.CreateSession(algorithm, inputBytes)
+	session, output, err := s.sessionManager.CreateSession(algorithm, inputBytes, string(sender))
 	if err != nil {
 		return dbus.Variant{}, NoPrompt, toDBusError(err)
 	}
@@ -190,7 +238,7 @@ func (s *Service) searchItemsInternal(ctx context.Context, attributes map[string
 }
 
 // Unlock unlocks the specified objects (D-Bus method)
-func (s *Service) Unlock(objects []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+func (s *Service) Unlock(objects []dbus.ObjectPath, sender dbus.Sender) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
 	ctx := context.Background()
 
 	// Check if already unlocked
@@ -205,7 +253,7 @@ func (s *Service) Unlock(objects []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.Obj
 	}
 
 	// Create a prompt for unlocking
-	prompt, err := s.promptManager.CreateUnlockPrompt(objects)
+	prompt, err := s.promptManager.CreateUnlockPrompt(objects, string(sender))
 	if err != nil {
 		return nil, NoPrompt, toDBusError(err)
 	}
@@ -225,9 +273,9 @@ func (s *Service) Lock(objects []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.Objec
 }
 
 // GetSecrets gets secrets for multiple items (D-Bus method)
-func (s *Service) GetSecrets(items []dbus.ObjectPath, session dbus.ObjectPath) (map[dbus.ObjectPath]Secret, *dbus.Error) {
+func (s *Service) GetSecrets(items []dbus.ObjectPath, session dbus.ObjectPath, sender dbus.Sender) (map[dbus.ObjectPath]Secret, *dbus.Error) {
 	// Validate session
-	if _, dbusErr := s.sessionManager.GetSessionOrError(session); dbusErr != nil {
+	if _, dbusErr := s.sessionManager.GetSessionOrError(session, sender); dbusErr != nil {
 		return nil, dbusErr
 	}
 
@@ -249,7 +297,7 @@ func (s *Service) GetSecrets(items []dbus.ObjectPath, session dbus.ObjectPath) (
 			continue
 		}
 
-		secret, dbusErr := item.GetSecret(session)
+		secret, dbusErr := item.GetSecret(session, sender)
 		if dbusErr != nil {
 			continue
 		}
