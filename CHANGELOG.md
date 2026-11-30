@@ -1,27 +1,101 @@
 ## 0.8.0 (2026-11-30)
 
-- Bumped the Noctalia plugin to 1.0.1; it now clears a submitted password from shared state when the panel closes or encoding fails.
-- Security: `GetSecret`, `GetSecrets` and item updates check the vault lock state on every call and never serve secrets from cache; reprompt items ask for the master password on each access.
-- Security: Secret Service sessions and prompts are bound to their D-Bus caller and cleaned up on disconnect; decrypt errors are generic and key material is cleared after use.
-- Security: the SSH agent purges cached keys when the vault locks, rejects key constraints it cannot enforce, and only sends RSA signature flags for `ssh-rsa` keys.
-- Hardened `bw serve` lifecycle (no orphaned process on startup failure or SIGTERM), password prompts (exact password, minimal environment) and the session file (atomic write, ownership and permission checks).
-- Startup failures are logged and exit with status 1 under systemd instead of being masked by the SIGTERM sent when the D-Bus name is released.
-- Hardened the systemd unit (`UMask=0077`, private runtime and config directories, extra sandboxing) and added D-Bus `SystemdService=` activation; the session file now persists under the unit.
-- PKGBUILD: `bitwarden-cli` is a hard dependency, the version is injected correctly, a `check()` runs the test suite, and the MIT `LICENSE` is installed.
-- D-Bus calls return standard error names; `CreateItem` keeps custom attributes and `xdg:schema`; collection properties emit `PropertiesChanged`.
-- Updated godbus to v5.2.4, x/crypto to v0.59.0 and x/sys to v0.50.0; Go 1.26 is now required.
-- Breaking: attribute matching is exact; `server=github.com` no longer matches `notgithub.com` or `www.github.com`, and only text custom fields are matched.
-- Breaking: `ssh-add -d` hides a key until the next vault lock or re-add instead of deleting it from the vault.
-- Breaking: `CreateCollection` with an empty alias returns `NotSupported`, and `SearchItems` returns nothing while the vault is locked and auto-unlock is off.
-- Breaking: the SSH agent refuses an existing socket directory with group or world permissions instead of changing them.
+- fix: exit when bw serve process dies ([8278e40](https://github.com/frap129/bitwarden-keyring/commit/8278e40))
+- fix: restart bw serve in-process when it exits ([f16aeff](https://github.com/frap129/bitwarden-keyring/commit/f16aeff))
+- fix(bitwarden): forward bw serve stderr to service log ([2e9ccc0](https://github.com/frap129/bitwarden-keyring/commit/2e9ccc0))
+- fix(bitwarden): harden serve lifecycle, prompts and session file ([1790685](https://github.com/frap129/bitwarden-keyring/commit/1790685))
+- fix(bitwarden): keep bw serve alive on unhandled rejections ([14b1e5e](https://github.com/frap129/bitwarden-keyring/commit/14b1e5e))
+- fix(cmd): keep signals captured during startup-failure cleanup ([efab173](https://github.com/frap129/bitwarden-keyring/commit/efab173))
+- fix(cmd): stop backend on startup failure and validate flags ([981a3a6](https://github.com/frap129/bitwarden-keyring/commit/981a3a6))
+- fix(crypto): generic decrypt errors and key material hygiene ([b217514](https://github.com/frap129/bitwarden-keyring/commit/b217514))
+- fix(dbus): bind secret sessions and prompts to their caller ([63f8f9a](https://github.com/frap129/bitwarden-keyring/commit/63f8f9a))
+- fix(dbus): enforce lock state and fresh item updates ([f8bcfdc](https://github.com/frap129/bitwarden-keyring/commit/f8bcfdc))
+- fix(dbus): use standard D-Bus error names ([224fa1d](https://github.com/frap129/bitwarden-keyring/commit/224fa1d))
+- fix(mapping): exact host matching and lossless attribute storage ([b8e987a](https://github.com/frap129/bitwarden-keyring/commit/b8e987a))
+- fix(mapping): match only text custom fields ([e74f930](https://github.com/frap129/bitwarden-keyring/commit/e74f930))
+- fix(noctalia): clear submitted password from shared state ([dcb9b93](https://github.com/frap129/bitwarden-keyring/commit/dcb9b93))
+- fix(ssh): purge keys on lock, evict-only remove, robust server shutdown ([bce7bf8](https://github.com/frap129/bitwarden-keyring/commit/bce7bf8))
+- chore: bump daemon to 0.8.0 and plugin to 1.0.1 ([00422c0](https://github.com/frap129/bitwarden-keyring/commit/00422c0))
+- chore(deps): update godbus, x/crypto and x/sys ([0fd1438](https://github.com/frap129/bitwarden-keyring/commit/0fd1438))
+- build: harden systemd unit and fix PKGBUILD version injection ([b717c42](https://github.com/frap129/bitwarden-keyring/commit/b717c42))
+- build: let systemd create the config directory for the session file ([dfa3ae9](https://github.com/frap129/bitwarden-keyring/commit/dfa3ae9))
+- docs: note unauthenticated loopback bw serve ([d2b915a](https://github.com/frap129/bitwarden-keyring/commit/d2b915a))
+- test(noctalia): expect plugin version 1.0.0 ([a25d1f8](https://github.com/frap129/bitwarden-keyring/commit/a25d1f8))
 
 ## 0.7.0 (2026-07-31)
 
-- Bumped the Noctalia plugin to 1.0.0.
-- Migrated the Noctalia integration to the v5 plugin API 16 catalog, service, and panel model.
-- Replaced plugin transport with short-lived authenticated loopback HTTP and request-ID-only CLI IPC.
-- Fixed backend timeout handling while retaining `--noctalia-timeout`.
-- Breaking: removed v4 metadata and installation support, the legacy socket flag, and the old plugin timeout, panel display, reveal, and animation settings.
+- chore: bump daemon and plugin versions ([f14f053](https://github.com/frap129/bitwarden-keyring/commit/f14f053))
+- chore: Update registry ([d8ee96e](https://github.com/frap129/bitwarden-keyring/commit/d8ee96e))
+- feat(noctalia): add authenticated v5 prompt bridge ([d3d4768](https://github.com/frap129/bitwarden-keyring/commit/d3d4768))
+- feat(noctalia): replace v4 socket client with v5 transport ([5455820](https://github.com/frap129/bitwarden-keyring/commit/5455820))
+- feat(noctalia-plugin): add v5 manifest and settings ([487cbf1](https://github.com/frap129/bitwarden-keyring/commit/487cbf1))
+- feat(noctalia-plugin): add v5 prompt service ([60ee2b1](https://github.com/frap129/bitwarden-keyring/commit/60ee2b1))
+- feat(noctalia-plugin): port unlock panel to v5 ([54c7ee4](https://github.com/frap129/bitwarden-keyring/commit/54c7ee4))
+- feat(noctalia-plugin): refine unlock panel layout ([bd18b69](https://github.com/frap129/bitwarden-keyring/commit/bd18b69))
+- feat(noctalia-plugin): target plugin API 16 ([f70da7f](https://github.com/frap129/bitwarden-keyring/commit/f70da7f))
+- test: remove redundant setup ([8c09815](https://github.com/frap129/bitwarden-keyring/commit/8c09815))
+- test(bitwarden): bound concurrent flight cleanup ([6365409](https://github.com/frap129/bitwarden-keyring/commit/6365409))
+- test(bitwarden): close concurrent flight spec gaps ([bfc6fe6](https://github.com/frap129/bitwarden-keyring/commit/bfc6fe6))
+- test(bitwarden): reproduce concurrent prompt retries ([bb6f4bb](https://github.com/frap129/bitwarden-keyring/commit/bb6f4bb))
+- test(noctalia): cover sequential and repeated cancellation flows ([7b975aa](https://github.com/frap129/bitwarden-keyring/commit/7b975aa))
+- test(noctalia-plugin): complete acknowledged cancellation ([e97c1e8](https://github.com/frap129/bitwarden-keyring/commit/e97c1e8))
+- test(noctalia-plugin): harden lifecycle restoration ([dc408db](https://github.com/frap129/bitwarden-keyring/commit/dc408db))
+- test(noctalia-plugin): harden v5 source contracts ([25dee5e](https://github.com/frap129/bitwarden-keyring/commit/25dee5e))
+- test(noctalia-plugin): reject invalid metadata syntax ([c94162f](https://github.com/frap129/bitwarden-keyring/commit/c94162f))
+- test(noctalia-plugin): reject noncanonical metadata integers ([0e45169](https://github.com/frap129/bitwarden-keyring/commit/0e45169))
+- test(noctalia-plugin): specify recoverable request lifecycle ([6037b3f](https://github.com/frap129/bitwarden-keyring/commit/6037b3f))
+- test(noctalia-plugin): strengthen lifecycle transitions ([fc960fb](https://github.com/frap129/bitwarden-keyring/commit/fc960fb))
+- test(noctalia-plugin): validate v5 translations ([b9bead0](https://github.com/frap129/bitwarden-keyring/commit/b9bead0))
+- test(ssh): preserve shared unlock failures ([9dc14f8](https://github.com/frap129/bitwarden-keyring/commit/9dc14f8))
+- refactor: simplify prompt cleanup flows ([00433a6](https://github.com/frap129/bitwarden-keyring/commit/00433a6))
+- refactor(noctalia): remove legacy socket configuration ([8e09a96](https://github.com/frap129/bitwarden-keyring/commit/8e09a96))
+- fix(bitwarden): close cancelled retry sessions ([52dc3ea](https://github.com/frap129/bitwarden-keyring/commit/52dc3ea))
+- fix(bitwarden): fail waiters when unlock owner aborts ([92285b2](https://github.com/frap129/bitwarden-keyring/commit/92285b2))
+- fix(bitwarden): harden unlock error handling ([562efee](https://github.com/frap129/bitwarden-keyring/commit/562efee))
+- fix(bitwarden): preserve retry session ownership ([3dfe3d9](https://github.com/frap129/bitwarden-keyring/commit/3dfe3d9))
+- fix(bitwarden): retry HTTP password failures ([db71277](https://github.com/frap129/bitwarden-keyring/commit/db71277))
+- fix(bitwarden): share concurrent unlock failures ([df32f06](https://github.com/frap129/bitwarden-keyring/commit/df32f06))
+- fix(noctalia): bind results to prompt sessions ([34d0315](https://github.com/frap129/bitwarden-keyring/commit/34d0315))
+- fix(noctalia): complete consumed result lifecycle ([343efbf](https://github.com/frap129/bitwarden-keyring/commit/343efbf))
+- fix(noctalia): correct v5 source detection ([74ca4ed](https://github.com/frap129/bitwarden-keyring/commit/74ca4ed))
+- fix(noctalia): cover bridge finalization failures ([6b29531](https://github.com/frap129/bitwarden-keyring/commit/6b29531))
+- fix(noctalia): finalize bridge lifecycle ([0675e6f](https://github.com/frap129/bitwarden-keyring/commit/0675e6f))
+- fix(noctalia): harden result and waiter lifecycle ([d08acae](https://github.com/frap129/bitwarden-keyring/commit/d08acae))
+- fix(noctalia): linearize prompt response delivery ([1c5f38a](https://github.com/frap129/bitwarden-keyring/commit/1c5f38a))
+- fix(noctalia): make response timeout terminal ([8cfb9b8](https://github.com/frap129/bitwarden-keyring/commit/8cfb9b8))
+- fix(noctalia): preserve cleanup error causes ([7b5a8ff](https://github.com/frap129/bitwarden-keyring/commit/7b5a8ff))
+- fix(noctalia): preserve descriptor identity cleanup ([39f3360](https://github.com/frap129/bitwarden-keyring/commit/39f3360))
+- fix(noctalia): preserve response terminal winner ([b9ac74e](https://github.com/frap129/bitwarden-keyring/commit/b9ac74e))
+- fix(noctalia): remove obsolete waiter hook ([8670d2f](https://github.com/frap129/bitwarden-keyring/commit/8670d2f))
+- fix(noctalia): require consumed response for results ([054a902](https://github.com/frap129/bitwarden-keyring/commit/054a902))
+- fix(noctalia): serialize bridge shutdown outcomes ([0c10eb2](https://github.com/frap129/bitwarden-keyring/commit/0c10eb2))
+- fix(noctalia): simplify response lifecycle ([d882bb2](https://github.com/frap129/bitwarden-keyring/commit/d882bb2))
+- fix(noctalia): tighten prompt bridge contracts ([e09faf6](https://github.com/frap129/bitwarden-keyring/commit/e09faf6))
+- fix(noctalia-plugin): acknowledge panel visibility ([6623a52](https://github.com/frap129/bitwarden-keyring/commit/6623a52))
+- fix(noctalia-plugin): authenticate bridge requests ([2d622c7](https://github.com/frap129/bitwarden-keyring/commit/2d622c7))
+- fix(noctalia-plugin): call HTTP API correctly ([3283035](https://github.com/frap129/bitwarden-keyring/commit/3283035))
+- fix(noctalia-plugin): canonicalize lifecycle queues ([6227a3b](https://github.com/frap129/bitwarden-keyring/commit/6227a3b))
+- fix(noctalia-plugin): clear terminal prompt commands ([8b43b5d](https://github.com/frap129/bitwarden-keyring/commit/8b43b5d))
+- fix(noctalia-plugin): close expired prompt panel ([0e461a3](https://github.com/frap129/bitwarden-keyring/commit/0e461a3))
+- fix(noctalia-plugin): complete v5 service lifecycle ([5895bd9](https://github.com/frap129/bitwarden-keyring/commit/5895bd9))
+- fix(noctalia-plugin): finalize startup recovery ordering ([228600a](https://github.com/frap129/bitwarden-keyring/commit/228600a))
+- fix(noctalia-plugin): guard retained recovery ownership ([6d893f6](https://github.com/frap129/bitwarden-keyring/commit/6d893f6))
+- fix(noctalia-plugin): guard stale panel callbacks ([429c9e0](https://github.com/frap129/bitwarden-keyring/commit/429c9e0))
+- fix(noctalia-plugin): harden panel lifecycle ([4fd9dcc](https://github.com/frap129/bitwarden-keyring/commit/4fd9dcc))
+- fix(noctalia-plugin): harden service command lifecycle ([705846e](https://github.com/frap129/bitwarden-keyring/commit/705846e))
+- fix(noctalia-plugin): isolate command acknowledgments ([d5a4a83](https://github.com/frap129/bitwarden-keyring/commit/d5a4a83))
+- fix(noctalia-plugin): preserve cancellation lifecycle ([9dbe9da](https://github.com/frap129/bitwarden-keyring/commit/9dbe9da))
+- fix(noctalia-plugin): preserve newer prompt input ([cf5d3dc](https://github.com/frap129/bitwarden-keyring/commit/cf5d3dc))
+- fix(noctalia-plugin): recover panel presence after reload ([2b4f9d6](https://github.com/frap129/bitwarden-keyring/commit/2b4f9d6))
+- fix(noctalia-plugin): recover queued prompts after reload ([3a75763](https://github.com/frap129/bitwarden-keyring/commit/3a75763))
+- fix(noctalia-plugin): recover queued prompts after reload ([6701b75](https://github.com/frap129/bitwarden-keyring/commit/6701b75))
+- fix(noctalia-plugin): reopen only after explicit close ([d3e771b](https://github.com/frap129/bitwarden-keyring/commit/d3e771b))
+- fix(noctalia-plugin): retain command across reload ([46fcddc](https://github.com/frap129/bitwarden-keyring/commit/46fcddc))
+- fix(noctalia-plugin): set socket permissions to 0700 after creation ([eff1b13](https://github.com/frap129/bitwarden-keyring/commit/eff1b13))
+- fix(noctalia-plugin): suppress unsafe panel retoggles ([b169498](https://github.com/frap129/bitwarden-keyring/commit/b169498))
+- fix(noctalia-plugin): use declarative UI controls ([1cf3b57](https://github.com/frap129/bitwarden-keyring/commit/1cf3b57))
+- fix(noctalia-plugin): use wall clock for panel recovery ([d7ce004](https://github.com/frap129/bitwarden-keyring/commit/d7ce004))
+- docs(noctalia): document v5 plugin installation ([c633573](https://github.com/frap129/bitwarden-keyring/commit/c633573))
 
 ## 0.6.0 (2026-02-07)
 
