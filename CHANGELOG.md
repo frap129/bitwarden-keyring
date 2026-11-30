@@ -1,5 +1,6 @@
-## Unreleased
+## 0.7.0 (2026-07-31)
 
+- Bumped the Noctalia plugin to 1.0.0.
 - Migrated the Noctalia integration to the v5 plugin API 16 catalog, service, and panel model.
 - Replaced plugin transport with short-lived authenticated loopback HTTP and request-ID-only CLI IPC.
 - Fixed backend timeout handling while retaining `--noctalia-timeout`.
