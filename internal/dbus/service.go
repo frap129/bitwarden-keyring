@@ -9,7 +9,6 @@ import (
 	"github.com/godbus/dbus/v5"
 
 	"github.com/joe/bitwarden-keyring/internal/bitwarden"
-	"github.com/joe/bitwarden-keyring/internal/logging"
 )
 
 // toDBusError converts backend errors to D-Bus errors with safe messages.
@@ -28,12 +27,9 @@ func toDBusError(err error) *dbus.Error {
 		}
 	}
 
-	// Map ErrUserCancelled to PromptDismissed error
+	// The Secret Service API has no dismissed error; a cancelled prompt leaves the vault locked
 	if errors.Is(err, bitwarden.ErrUserCancelled) {
-		return &dbus.Error{
-			Name: "org.freedesktop.Secret.Error.PromptDismissed",
-			Body: []interface{}{"Prompt was dismissed"},
-		}
+		return newDBusError(ErrIsLocked, "Prompt was dismissed")
 	}
 
 	// For all other errors (including APIError), return a generic "backend error"
@@ -148,7 +144,9 @@ func (s *Service) OpenSession(algorithm string, input dbus.Variant) (dbus.Varian
 
 // CreateCollection creates a new collection (D-Bus method)
 func (s *Service) CreateCollection(properties map[string]dbus.Variant, alias string) (dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
-	// We only support the default collection for now
+	if alias != "default" {
+		return NoPrompt, NoPrompt, newDBusError(ErrNotSupported, "only the default collection is supported")
+	}
 	coll, err := s.collectionManager.EnsureDefaultCollection()
 	if err != nil {
 		return NoPrompt, NoPrompt, toDBusError(err)
@@ -272,14 +270,16 @@ func (s *Service) ReadAlias(name string) (dbus.ObjectPath, *dbus.Error) {
 
 // SetAlias sets the collection for the given alias (D-Bus method)
 func (s *Service) SetAlias(name string, collection dbus.ObjectPath) *dbus.Error {
-	logging.L.With("component", "dbus").Info("SetAlias not implemented, ignoring", "alias", name, "collection", collection)
-	return nil
+	if name == "default" && collection == DefaultCollectionPath {
+		return nil
+	}
+	return newDBusError(ErrNotSupported, "aliases cannot be changed")
 }
 
 // Get implements org.freedesktop.DBus.Properties.Get
 func (s *Service) Get(iface, property string) (dbus.Variant, *dbus.Error) {
 	if iface != ServiceInterface {
-		return dbus.Variant{}, toDBusError(fmt.Errorf("unknown interface: %s", iface))
+		return dbus.Variant{}, newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
 	}
 
 	switch property {
@@ -288,19 +288,25 @@ func (s *Service) Get(iface, property string) (dbus.Variant, *dbus.Error) {
 		return dbus.MakeVariant(paths), nil
 
 	default:
-		return dbus.Variant{}, toDBusError(fmt.Errorf("unknown property: %s", property))
+		return dbus.Variant{}, newDBusError(ErrUnknownProperty, "unknown property: "+property)
 	}
 }
 
 // Set implements org.freedesktop.DBus.Properties.Set
 func (s *Service) Set(iface, property string, value dbus.Variant) *dbus.Error {
-	return toDBusError(fmt.Errorf("property %s is read-only", property))
+	if iface != ServiceInterface {
+		return newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
+	}
+	if property == "Collections" {
+		return newDBusError(ErrPropertyReadOnly, "property is read-only: "+property)
+	}
+	return newDBusError(ErrUnknownProperty, "unknown property: "+property)
 }
 
 // GetAll implements org.freedesktop.DBus.Properties.GetAll
 func (s *Service) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
 	if iface != ServiceInterface {
-		return nil, toDBusError(fmt.Errorf("unknown interface: %s", iface))
+		return nil, newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
 	}
 
 	props := map[string]dbus.Variant{

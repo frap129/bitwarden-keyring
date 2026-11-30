@@ -304,7 +304,7 @@ func (i *Item) SetSecret(secret Secret) *dbus.Error {
 // Get implements org.freedesktop.DBus.Properties.Get
 func (i *Item) Get(iface, property string) (dbus.Variant, *dbus.Error) {
 	if iface != ItemInterface {
-		return dbus.Variant{}, toDBusError(fmt.Errorf("unknown interface: %s", iface))
+		return dbus.Variant{}, newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
 	}
 
 	// Handle Locked property separately since it needs to query bwClient
@@ -332,14 +332,14 @@ func (i *Item) Get(iface, property string) (dbus.Variant, *dbus.Error) {
 		return dbus.MakeVariant(uint64(i.bwItem.RevisionDate.Unix())), nil
 
 	default:
-		return dbus.Variant{}, toDBusError(fmt.Errorf("unknown property: %s", property))
+		return dbus.Variant{}, newDBusError(ErrUnknownProperty, "unknown property: "+property)
 	}
 }
 
 // Set implements org.freedesktop.DBus.Properties.Set
 func (i *Item) Set(iface, property string, value dbus.Variant) *dbus.Error {
 	if iface != ItemInterface {
-		return toDBusError(fmt.Errorf("unknown interface: %s", iface))
+		return newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
 	}
 
 	ctx := context.Background()
@@ -351,7 +351,7 @@ func (i *Item) Set(iface, property string, value dbus.Variant) *dbus.Error {
 	case "Label":
 		label, ok := value.Value().(string)
 		if !ok {
-			return toDBusError(fmt.Errorf("invalid label type"))
+			return newDBusError(ErrInvalidArgs, "invalid label type")
 		}
 		i.bwItem.Name = label
 
@@ -372,7 +372,7 @@ func (i *Item) Set(iface, property string, value dbus.Variant) *dbus.Error {
 	case "Attributes":
 		attrs, ok := value.Value().(map[string]string)
 		if !ok {
-			return toDBusError(fmt.Errorf("invalid attributes type: expected map[string]string"))
+			return newDBusError(ErrInvalidArgs, "invalid attributes type: expected map[string]string")
 		}
 
 		// Update item from attributes
@@ -393,15 +393,18 @@ func (i *Item) Set(iface, property string, value dbus.Variant) *dbus.Error {
 
 		return nil
 
+	case "Locked", "Created", "Modified":
+		return newDBusError(ErrPropertyReadOnly, "property is read-only: "+property)
+
 	default:
-		return toDBusError(fmt.Errorf("unknown or read-only property: %s", property))
+		return newDBusError(ErrUnknownProperty, "unknown property: "+property)
 	}
 }
 
 // GetAll implements org.freedesktop.DBus.Properties.GetAll
 func (i *Item) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
 	if iface != ItemInterface {
-		return nil, toDBusError(fmt.Errorf("unknown interface: %s", iface))
+		return nil, newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
 	}
 
 	// Check lock state before holding the lock

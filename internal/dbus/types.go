@@ -28,6 +28,12 @@ const (
 	ErrNoSession    = "org.freedesktop.Secret.Error.NoSession"
 	ErrNoSuchObject = "org.freedesktop.Secret.Error.NoSuchObject"
 
+	ErrUnknownInterface = "org.freedesktop.DBus.Error.UnknownInterface"
+	ErrUnknownProperty  = "org.freedesktop.DBus.Error.UnknownProperty"
+	ErrPropertyReadOnly = "org.freedesktop.DBus.Error.PropertyReadOnly"
+	ErrNotSupported     = "org.freedesktop.DBus.Error.NotSupported"
+	ErrInvalidArgs      = "org.freedesktop.DBus.Error.InvalidArgs"
+
 	// Property keys for D-Bus properties
 	PropItemLabel      = "org.freedesktop.Secret.Item.Label"
 	PropItemAttributes = "org.freedesktop.Secret.Item.Attributes"

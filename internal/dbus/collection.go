@@ -32,6 +32,7 @@ type CollectionManager struct {
 	collections    map[dbus.ObjectPath]*Collection
 	defaultAlias   dbus.ObjectPath
 	mu             sync.RWMutex
+	exportFunc     func(*Collection) error // for testing; defaults to exportCollection
 }
 
 // NewCollectionManager creates a new collection manager
@@ -67,7 +68,11 @@ func (cm *CollectionManager) EnsureDefaultCollection() (*Collection, error) {
 		sessionManager: cm.sessionManager,
 	}
 
-	if err := cm.exportCollection(coll); err != nil {
+	exportFn := cm.exportFunc
+	if exportFn == nil {
+		exportFn = cm.exportCollection
+	}
+	if err := exportFn(coll); err != nil {
 		return nil, err
 	}
 
@@ -295,7 +300,7 @@ func (c *Collection) CreateItem(properties map[string]dbus.Variant, secret Secre
 // Get implements org.freedesktop.DBus.Properties.Get
 func (c *Collection) Get(iface, property string) (dbus.Variant, *dbus.Error) {
 	if iface != CollectionInterface {
-		return dbus.Variant{}, toDBusError(fmt.Errorf("unknown interface: %s", iface))
+		return dbus.Variant{}, newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
 	}
 
 	// Handle timestamp properties outside the lock — they only need bwClient (immutable).
@@ -325,14 +330,14 @@ func (c *Collection) Get(iface, property string) (dbus.Variant, *dbus.Error) {
 		return dbus.MakeVariant(c.bwClient.IsLockedSafe(ctx)), nil
 
 	default:
-		return dbus.Variant{}, toDBusError(fmt.Errorf("unknown property: %s", property))
+		return dbus.Variant{}, newDBusError(ErrUnknownProperty, "unknown property: "+property)
 	}
 }
 
 // Set implements org.freedesktop.DBus.Properties.Set
 func (c *Collection) Set(iface, property string, value dbus.Variant) *dbus.Error {
 	if iface != CollectionInterface {
-		return toDBusError(fmt.Errorf("unknown interface: %s", iface))
+		return newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
 	}
 
 	c.mu.Lock()
@@ -342,20 +347,23 @@ func (c *Collection) Set(iface, property string, value dbus.Variant) *dbus.Error
 	case "Label":
 		label, ok := value.Value().(string)
 		if !ok {
-			return toDBusError(fmt.Errorf("invalid label type"))
+			return newDBusError(ErrInvalidArgs, "invalid label type")
 		}
 		c.label = label
 		return nil
 
+	case "Items", "Locked", "Created", "Modified":
+		return newDBusError(ErrPropertyReadOnly, "property is read-only: "+property)
+
 	default:
-		return toDBusError(fmt.Errorf("unknown or read-only property: %s", property))
+		return newDBusError(ErrUnknownProperty, "unknown property: "+property)
 	}
 }
 
 // GetAll implements org.freedesktop.DBus.Properties.GetAll
 func (c *Collection) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
 	if iface != CollectionInterface {
-		return nil, toDBusError(fmt.Errorf("unknown interface: %s", iface))
+		return nil, newDBusError(ErrUnknownInterface, "unknown interface: "+iface)
 	}
 
 	// Fetch timestamp outside the lock — it only needs bwClient (immutable).

@@ -6,6 +6,11 @@ import (
 	"github.com/joe/bitwarden-keyring/internal/logging"
 )
 
+// newDBusError builds a D-Bus error with a single message body.
+func newDBusError(name, msg string) *dbus.Error {
+	return &dbus.Error{Name: name, Body: []interface{}{msg}}
+}
+
 // exportDBusObject exports an object to D-Bus with the standard interface pattern.
 // It exports the main interface, optionally the Properties interface, and always
 // exports the Introspectable interface.

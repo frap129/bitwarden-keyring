@@ -33,6 +33,8 @@ type PromptManager struct {
 	prompts  map[dbus.ObjectPath]*Prompt
 	counter  uint64
 	mu       sync.RWMutex
+	// for testing; defaults to exportPrompt
+	exportFunc func(*Prompt) error
 }
 
 // NewPromptManager creates a new prompt manager
@@ -61,7 +63,11 @@ func (pm *PromptManager) CreateUnlockPrompt(objects []dbus.ObjectPath) (*Prompt,
 	pm.prompts[path] = prompt
 	pm.mu.Unlock()
 
-	if err := pm.exportPrompt(prompt); err != nil {
+	exportFn := pm.exportFunc
+	if exportFn == nil {
+		exportFn = pm.exportPrompt
+	}
+	if err := exportFn(prompt); err != nil {
 		pm.mu.Lock()
 		delete(pm.prompts, path)
 		pm.mu.Unlock()
@@ -82,7 +88,9 @@ func (pm *PromptManager) RemovePrompt(path dbus.ObjectPath) {
 	defer pm.mu.Unlock()
 
 	if _, ok := pm.prompts[path]; ok {
-		unexportDBusObject(pm.conn, path, PromptInterface, false)
+		if pm.conn != nil {
+			unexportDBusObject(pm.conn, path, PromptInterface, false)
+		}
 		delete(pm.prompts, path)
 	}
 }
@@ -197,11 +205,5 @@ func (p *Prompt) emitCompleted(dismissed bool, result interface{}) {
 		resultVariant = dbus.MakeVariant(result)
 	}
 
-	signal := &dbus.Signal{
-		Path: p.path,
-		Name: PromptInterface + ".Completed",
-		Body: []interface{}{dismissed, resultVariant},
-	}
-
-	p.conn.Emit(signal.Path, signal.Name, signal.Body...)
+	emit(p.conn, p.path, PromptInterface+".Completed", dismissed, resultVariant)
 }
