@@ -26,14 +26,16 @@ build() {
     export CGO_CFLAGS="${CFLAGS}"
     export CGO_CXXFLAGS="${CXXFLAGS}"
     export CGO_LDFLAGS="${LDFLAGS}"
-    export GOFLAGS="-buildmode=pie -trimpath -mod=readonly -modcacherw"
+    export GOFLAGS="-buildmode=pie -mod=readonly -modcacherw"
 
-    go build -o "$pkgname" -ldflags "-linkmode=external -X main.version=${pkgver}" ./cmd/bitwarden-keyring
+    go build -trimpath -o "$pkgname" -ldflags "-linkmode=external -X main.version=${pkgver}" ./cmd/bitwarden-keyring
 }
 
 check() {
     cd "$srcdir/.."
-    go test ./...
+    # Not ./...: this in-place PKGBUILD leaves makepkg's $pkgdir (pkg/, mode 0111
+    # during build/check) inside the source tree, and go would try to walk it.
+    go test ./cmd/... ./internal/...
 }
 
 package() {

@@ -28,7 +28,16 @@ func repositoryRoot(t *testing.T) string {
 	if !ok {
 		t.Fatal("resolve test source path")
 	}
-	return filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "..", ".."))
+	// -trimpath rewrites sourceFile to the module path, which does not exist
+	// on disk; go test runs with cwd set to the package directory.
+	if _, err := os.Stat(sourceFile); err == nil {
+		return filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "..", ".."))
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve test working directory: %v", err)
+	}
+	return filepath.Clean(filepath.Join(wd, "..", ".."))
 }
 
 func TestV5PluginCatalogContract(t *testing.T) {
