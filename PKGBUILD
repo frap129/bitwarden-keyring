@@ -14,7 +14,7 @@ optdepends=(
     'rofi: password prompt for tiling WMs'
     'noctalia-shell: Native panel-based password prompts'
 )
-provides=('secret-service')
+provides=('org.freedesktop.secrets' 'secret-service')
 conflicts=('gnome-keyring')
 backup=()
 source=()
